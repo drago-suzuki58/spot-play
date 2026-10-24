@@ -385,3 +385,28 @@ def test_edit_original_raises_other_errors(monkeypatch):
     monkeypatch.setattr(app.discord_api, "request", fake_request)
     with pytest.raises(app.discord_api.DiscordError):
         app.discord_api.edit_original("app", "tok", {})
+
+
+def test_backup_response(monkeypatch, sent):
+    fake = FakeController()
+    calls = []
+
+    def backup(slot, name):
+        calls.append((slot, name))
+        return {"saved_at": datetime(2026, 10, 24, tzinfo=timezone.utc), "kind": "checkpoint"}
+
+    fake.backup = backup
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("backup", {"slot": "mc", "name": "before-update"}))
+    assert calls == [("mc", "before-update")]
+    assert "before-update" in _text(sent[0][1])
+    assert "checkpoint" in _text(sent[0][1])
+
+
+def test_backup_error_response(monkeypatch, sent):
+    def backup(*_):
+        raise ctl.BackupError("同じ名前のバックアップが既にあります。")
+
+    monkeypatch.setattr(app.ctl, "backup", backup)
+    app.process_interaction(_command("backup", {"slot": "mc", "name": "test"}))
+    assert "同じ名前" in _text(sent[0][1])

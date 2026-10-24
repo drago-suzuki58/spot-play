@@ -14,7 +14,7 @@ imds() { curl -sSf -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254
 SLOT=$(imds tags/instance/Slot)
 REGION=$(imds placement/region)
 
-dnf install -y zstd
+dnf install -y zstd nftables
 
 id spotplay >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/spotplay --shell /sbin/nologin spotplay
 

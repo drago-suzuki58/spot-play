@@ -173,6 +173,17 @@ def not_running(slot: str) -> dict:
     return notice(GRAY, f"{slot} は起動していません")
 
 
+def backup_saved(slot: str, name: str, state: dict) -> dict:
+    saved = int(state["saved_at"].timestamp())
+    kind = KINDS.get(state.get("kind"), "不明")
+    return notice(
+        GREEN,
+        f"{slot} のバックアップを作成しました",
+        f"**名前**　`{name}`\n**元の保存**　<t:{saved}:f>（{kind}）\n"
+        "S3に保存済みのstateをコピーしました。現在のプレイ状況を保存する操作ではありません。",
+    )
+
+
 # --- 通知 ---
 
 

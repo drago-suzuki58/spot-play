@@ -105,6 +105,24 @@ data "aws_iam_policy_document" "discord" {
   }
 
   statement {
+    sid       = "ReadStateVersion"
+    actions   = ["s3:GetObjectVersion"]
+    resources = ["${aws_s3_bucket.main.arn}/slots/*/state.tar.zst"]
+  }
+
+  statement {
+    sid       = "CreateBackup"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.main.arn}/backups/*/state.tar.zst"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "s3:if-none-match"
+      values   = ["*"]
+    }
+  }
+
+  statement {
     sid = "Describe"
     actions = [
       "ec2:DescribeInstances",

@@ -9,7 +9,7 @@ Discordのスラッシュコマンドでゲームサーバーを起動・停止�
 - Slotは `s3://<bucket>/slots/<slot>/` に置く、ゲーム1つ分の設定・スクリプト・データです。
 - EC2は使い捨てです。起動時にRunnerがSlotを取得し、`setup.sh` → `restore.sh` → `start.sh` を実行します。
 - 停止時はRunnerが `stop.sh` → `archive.sh` を実行し、`state.tar.zst` をS3へ上書きしてからインスタンスを終了（terminate）します。過去の世代はS3 Versioningで保持します。
-- ゲーム固有の処理はすべてSlotのスクリプトに書きます。例は `examples/minecraft-java/` にあります。
+- ゲーム固有の処理はすべてSlotのスクリプトに書きます。例は `examples/minecraft-java/` と `examples/palworld/` にあります。
 - Discordからの操作は `discord` Lambdaが受け付けます。Slotごとに1台だけ起動するよう `slots/<slot>/lock` で排他し、Security Group `spot-play-<slot>` を `slot.json` の `ports` に合わせて作成・同期します。
 - Spotは `instance_types` の順に各AZで試し、すべて容量不足などで起動できず `allow_on_demand_fallback` が有効ならオンデマンドで起動します。
 
@@ -90,6 +90,16 @@ aws s3 cp base.tar.zst "s3://$B/slots/minecraft-vanilla/base.tar.zst"
 
 既存のSlotへ `aws s3 sync --delete` を使わないでください。保存済みの `state.tar.zst` が削除されます。
 
+### Palworldの例
+
+`examples/palworld/slot/` を作業用ディレクトリにコピーし、`slot.json` の `dns` と `slot.env` の `SERVER_PASSWORD` を設定してから、`slots/palworld/` へアップロードしてください。パスワードを設定したファイルはコミットしないでください。
+
+- Steam版の専用サーバーです。x86_64のAL2023、既定で4vCPU・16GBを使います。大きなワールドではメモリを増やしてください。
+- baseは不要です。起動のたびにDepotDownloaderで最新のサーバー本体を取得するため、クライアントも対応するバージョンが必要です。DepotDownloader自体はバージョンとSHA256を固定しています。
+- 接続先は `dns` に設定したホスト名のUDP 8211です。REST API（TCP 8212）は公開せず、インスタンス内からだけ使用します。管理者パスワードは起動ごとに生成します。
+- 人数取得、checkpointの保存要求、停止はREST APIを使います。ワールドは初回に新規作成し、`SaveGames` とワールドIDを含む `GameUserSettings.ini` をstateに保存します。パスワード入りの設定やログ、サーバー本体は含めません。
+- checkpointは保存要求後のファイルをアーカイブします。稼働中の全ファイルに対するトランザクショナルなスナップショットではありません。ファイルの更新をtarが検出した場合は失敗として扱い、以前のstateを残します。
+
 ## 使い方
 
 | コマンド | 動作 |
@@ -98,8 +108,25 @@ aws s3 cp base.tar.zst "s3://$B/slots/minecraft-vanilla/base.tar.zst"
 | `/spot stop <slot> [force]` | 保存してから停止する。`force:true` なら保存せずに停止する |
 | `/spot status [slot]` | 状態（稼働中・停止中、接続先、最終保存）を表示する |
 | `/spot list` | Slotの一覧を表示する |
+| `/spot backup <slot> <name>` | S3上の保存済みstateを名前付きでコピーする。稼働中でも実行可 |
 
 DMや他のサーバーからの操作は受け付けません。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
+
+### バックアップと手動復元
+
+バックアップ先は `backups/<slot>/<name>/state.tar.zst` です。名前は小文字の英数字とハイフンのみで、同名への上書きは拒否します。元の保存時刻と種類をDiscordに表示します。実行時のプレイ状況を新たに保存する操作ではなく、最新のcheckpointまたは停止時のstateのコピーです。上限は5GiB、自動削除はありません。
+
+復元コマンドはありません。手動復元は、Slotを正常に停止し、EC2の終了とlockの解放まで確認してから行ってください。復元前の状態を別名でバックアップし、復元作業中は他の人が起動しないようにします。
+
+```bash
+B=$(terraform -chdir=terraform output -raw bucket)
+SLOT=palworld
+NAME=before-update
+# 復元前に /spot backup で現在のstateも別名で保管しておく
+aws s3 cp "s3://$B/backups/$SLOT/$NAME/state.tar.zst" "s3://$B/slots/$SLOT/state.tar.zst"
+```
+
+stateだけを戻すため、当時のゲーム本体・Modとの互換性も確認してください。特に自動更新するゲームでは、古いセーブを新バージョンで読めるとは限りません。
 
 ## Slotの書き方
 
@@ -110,7 +137,12 @@ DMや他のサーバーからの操作は受け付けません。Runnerのログ
 ```bash
 sp-probe mcping <port>   # Minecraft Server List Ping
 sp-probe a2s <port>      # Steam A2S_INFO
+sp-probe traffic <tcp|udp> <port> [--min-bytes-per-sec N]
 ```
+
+`traffic` は人数を取得できないゲーム向けの代替です。Runnerが30秒間隔で採取する受信バイト数から、しきい値未満なら0、以上なら1を返します。しきい値の既定は128バイト/秒です。受信量は実人数ではないため、検索・スキャンでも稼働と判定したり、通信が少ないプレイヤーを見逃したりします。ゲームごとに実測し、しきい値を指定してください。Palworldの例はこの推定ではなくREST APIの人数を使います。
+
+対象は `slot.json` の `ports` です。範囲指定はその範囲全体の合計を返します。ループバック通信は含みません。観測が2回揃う前、90秒以上古い場合、カウンタのリセット・取得失敗時は非0終了とし、無人とは扱いません。カウンタはrootが管理し、ゲームユーザーは `/run/spot-play/traffic.json` を読むだけです。
 
 ## Spot中断の模擬
 

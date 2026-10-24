@@ -24,6 +24,7 @@ CAPACITY_ERRORS = {
 }
 AMI_PARAMETER = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-{arch}"
 NOT_FOUND = ("NoSuchKey", "404", "NotFound")
+MAX_COPY_BYTES = 5 * 1024**3
 
 
 class SlotNotFound(LookupError):
@@ -38,6 +39,10 @@ class AlreadyRunning(RuntimeError):
 
 class LaunchError(RuntimeError):
     pass
+
+
+class BackupError(ValueError):
+    """バックアップ要求を実行できない。"""
 
 
 def lock_is_stale(lock: dict, instance_state: str | None, now: datetime) -> bool:
@@ -383,4 +388,46 @@ class Controller:
             "slot": slot,
             "instance": self.running_instance(slot),
             "state": self.last_state(slot),
+        }
+
+    def backup(self, slot: str, name: str) -> dict:
+        self.load_slot(slot)
+        # パスを組み立てる前に検証する。Slotと同じ文字集合を使う。
+        try:
+            validate_slot_name(name)
+        except SlotError as e:
+            raise BackupError("名前は小文字の英数字とハイフンで指定してください。") from e
+        key = f"slots/{slot}/state.tar.zst"
+        try:
+            head = self.s3.head_object(Bucket=self.bucket, Key=key)
+        except ClientError as e:
+            if _error_code(e) in NOT_FOUND:
+                raise BackupError("保存されたstateがありません。") from e
+            raise
+        if head["ContentLength"] > MAX_COPY_BYTES:
+            raise BackupError("5GiBを超えるstateはこのコマンドでコピーできません。")
+        destination = f"backups/{slot}/{name}/state.tar.zst"
+        try:
+            result = self.s3.copy_object(
+                Bucket=self.bucket,
+                Key=destination,
+                # HEADとコピーの間にcheckpointが更新されても、表示した版をコピーする。
+                CopySource={"Bucket": self.bucket, "Key": key, "VersionId": head["VersionId"]},
+                IfNoneMatch="*",
+                MetadataDirective="COPY",
+                TaggingDirective="REPLACE",
+            )
+        except ClientError as e:
+            if _error_code(e) == "PreconditionFailed":
+                raise BackupError(
+                    "同じ名前のバックアップが既にあります。別の名前を指定してください。"
+                ) from e
+            if _error_code(e) == "ConditionalRequestConflict":
+                raise BackupError("別のコピーと競合しました。もう一度実行してください。") from e
+            raise
+        return {
+            "key": destination,
+            "version_id": result["VersionId"],
+            "saved_at": head["LastModified"],
+            **head.get("Metadata", {}),
         }

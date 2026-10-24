@@ -3,6 +3,7 @@
 
   sp-probe a2s <port>      Steam A2S_INFO
   sp-probe mcping <port>   Minecraft Server List Ping
+  sp-probe traffic <proto> <port> [--min-bytes-per-sec N]  受信量から0/1を返す
 
 ローカル（127.0.0.1）のサーバーに問い合わせる。取得できなければ非0で終了する。
 AL2023標準のPython 3.9で動くよう、標準ライブラリだけを使う。
@@ -12,12 +13,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import socket
 import struct
 import sys
+import time
+from pathlib import Path
 
 HOST = "127.0.0.1"
 TIMEOUT_SECONDS = 5
+TRAFFIC_FILE = Path("/run/spot-play/traffic.json")
+TRAFFIC_MAX_AGE_SECONDS = 90
+DEFAULT_MIN_BYTES_PER_SEC = 128
 
 
 def encode_varint(value: int) -> bytes:
@@ -96,14 +103,63 @@ def a2s(port: int, host: str = HOST) -> int:
 PROBES = {"a2s": a2s, "mcping": mcping}
 
 
+def traffic(proto: str, port: int, min_bytes_per_sec: float = DEFAULT_MIN_BYTES_PER_SEC) -> int:
+    samples = json.loads(TRAFFIC_FILE.read_text())
+    if len(samples) != 2:
+        raise ValueError("traffic needs two samples")
+    previous, current = samples
+    elapsed = current["time"] - previous["time"]
+    age = time.monotonic() - current["time"]
+    if not 0 < elapsed <= TRAFFIC_MAX_AGE_SECONDS or not 0 <= age <= TRAFFIC_MAX_AGE_SECONDS:
+        raise ValueError("traffic samples are stale or invalid")
+    for key, received in current["bytes"].items():
+        protocol, ports = key.split(":")
+        first, last = map(int, ports.split("-"))
+        if protocol == proto and first <= port <= last:
+            before = previous["bytes"][key]
+            if any(type(value) is not int or value < 0 for value in (before, received)):
+                raise ValueError("invalid traffic byte count")
+            delta = received - before
+            if delta < 0:
+                raise ValueError("traffic counter reset")
+            return int(delta / elapsed >= min_bytes_per_sec)
+    raise ValueError("port is not declared in slot.json")
+
+
+def port_number(value: str) -> int:
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def positive_rate(value: str) -> float:
+    rate = float(value)
+    if not math.isfinite(rate) or rate <= 0:
+        raise argparse.ArgumentTypeError("rate must be finite and positive")
+    return rate
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sp-probe")
-    parser.add_argument("probe", choices=sorted(PROBES))
-    parser.add_argument("port", type=int)
+    commands = parser.add_subparsers(dest="probe", required=True)
+    for name in PROBES:
+        commands.add_parser(name).add_argument("port", type=port_number)
+    traffic_parser = commands.add_parser("traffic")
+    traffic_parser.add_argument("proto", choices=("tcp", "udp"))
+    traffic_parser.add_argument("port", type=port_number)
+    traffic_parser.add_argument(
+        "--min-bytes-per-sec", type=positive_rate, default=DEFAULT_MIN_BYTES_PER_SEC
+    )
     args = parser.parse_args(argv)
     try:
-        print(PROBES[args.probe](args.port))
-    except (OSError, ValueError, KeyError, IndexError) as e:
+        count = (
+            traffic(args.proto, args.port, args.min_bytes_per_sec)
+            if args.probe == "traffic"
+            else PROBES[args.probe](args.port)
+        )
+        print(count)
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
         print(f"sp-probe: {e}", file=sys.stderr)
         return 1
     return 0

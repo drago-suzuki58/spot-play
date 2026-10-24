@@ -3,9 +3,11 @@ import itertools
 import json
 from datetime import datetime, timedelta, timezone
 
+import boto3
 import controller as ctl
 import pytest
 from botocore.exceptions import ClientError
+from botocore.stub import Stubber
 from slot_contract import SlotError
 
 
@@ -227,3 +229,82 @@ def test_malformed_instance_id_in_lock_is_stale():
     c.record_instance("mc", version, "i-bad")
     c.acquire_lock("mc", "bob")
     assert c.read_lock("mc")[0]["requested_by"] == "bob"
+
+
+HEAD = {
+    "LastModified": NOW,
+    "ContentLength": 123,
+    "VersionId": "source-v1",
+    "Metadata": {"kind": "checkpoint", "clean": "false"},
+}
+
+
+def _backup_controller(monkeypatch):
+    s3 = boto3.client("s3")
+    c = _controller(s3=s3)
+    monkeypatch.setattr(c, "load_slot", lambda _: {})
+    return c, Stubber(s3)
+
+
+def _copy_params():
+    return {
+        "Bucket": "b",
+        "Key": "backups/mc/test/state.tar.zst",
+        "CopySource": {"Bucket": "b", "Key": "slots/mc/state.tar.zst", "VersionId": "source-v1"},
+        "IfNoneMatch": "*",
+        "MetadataDirective": "COPY",
+        "TaggingDirective": "REPLACE",
+    }
+
+
+def test_backup_pins_source_version_and_preserves_metadata(monkeypatch):
+    c, stub = _backup_controller(monkeypatch)
+    stub.add_response("head_object", HEAD, {"Bucket": "b", "Key": "slots/mc/state.tar.zst"})
+    stub.add_response("copy_object", {"VersionId": "backup-v1"}, _copy_params())
+    with stub:
+        result = c.backup("mc", "test")
+    assert result == {
+        "key": "backups/mc/test/state.tar.zst",
+        "version_id": "backup-v1",
+        "saved_at": NOW,
+        "kind": "checkpoint",
+        "clean": "false",
+    }
+    stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("code", ["PreconditionFailed", "ConditionalRequestConflict"])
+def test_backup_conflict_is_reported(monkeypatch, code):
+    c, stub = _backup_controller(monkeypatch)
+    stub.add_response("head_object", HEAD)
+    stub.add_client_error("copy_object", code, expected_params=_copy_params())
+    with stub, pytest.raises(ctl.BackupError):
+        c.backup("mc", "test")
+
+
+@pytest.mark.parametrize("name", ["", "../x", "A", "a/b", "a_b"])
+def test_backup_rejects_invalid_name_before_copy(monkeypatch, name):
+    c, stub = _backup_controller(monkeypatch)
+    with stub, pytest.raises(ctl.BackupError):
+        c.backup("mc", name)
+
+
+def test_backup_missing_state(monkeypatch):
+    c, stub = _backup_controller(monkeypatch)
+    stub.add_client_error("head_object", "404")
+    with stub, pytest.raises(ctl.BackupError, match="stateがありません"):
+        c.backup("mc", "test")
+
+
+def test_backup_rejects_large_state(monkeypatch):
+    c, stub = _backup_controller(monkeypatch)
+    stub.add_response("head_object", {**HEAD, "ContentLength": ctl.MAX_COPY_BYTES + 1})
+    with stub, pytest.raises(ctl.BackupError, match="5GiB"):
+        c.backup("mc", "test")
+
+
+def test_backup_does_not_hide_permission_errors(monkeypatch):
+    c, stub = _backup_controller(monkeypatch)
+    stub.add_client_error("head_object", "AccessDenied")
+    with stub, pytest.raises(ClientError):
+        c.backup("mc", "test")

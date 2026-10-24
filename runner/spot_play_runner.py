@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import IO
 
 from slot_contract import SlotError, load_slot_json
+from traffic import TrafficCounters
 
 CONF_FILE = Path("/etc/spot-play/runner.env")
 CACHE_ROOT = Path("/var/lib/spot-play")
@@ -199,6 +200,8 @@ class Runner:
         try:
             self.prepare()
             config = self.slot_config()
+            traffic = TrafficCounters(config["ports"])
+            traffic.setup()
             self.start(config["lifecycle"]["start_timeout_minutes"] * 60)
         except Exception as e:
             log.exception("start failed")
@@ -208,7 +211,7 @@ class Runner:
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         READY_FLAG.touch()
         self.put_event("RunnerReady")
-        self.monitor(config)
+        self.monitor(config, traffic)
 
     def prepare(self) -> None:
         """Slotの設定・スクリプト・base・stateを取得する。"""
@@ -248,7 +251,7 @@ class Runner:
 
     # --- 監視 ---
 
-    def monitor(self, config: dict) -> None:
+    def monitor(self, config: dict, traffic: TrafficCounters) -> None:
         # このプロセスが終了するとsystemdがゲームごと止めてしまうため、戻らない
         monitor = Monitor(config["lifecycle"], time.monotonic())
         next_players = 0.0
@@ -264,6 +267,10 @@ class Runner:
 
                 if not stopping and now >= next_players:
                     next_players = now + PLAYERS_INTERVAL_SECONDS
+                    try:
+                        traffic.sample()
+                    except Exception:
+                        log.exception("failed to sample traffic")
                     monitor.observe_players(now, self.count_players())
 
                 action = monitor.next_action(now, stopping)

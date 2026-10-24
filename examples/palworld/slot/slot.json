@@ -1,0 +1,13 @@
+{
+  "instance_types": ["m8a.xlarge", "m7a.xlarge"],
+  "allow_on_demand_fallback": false,
+  "disk_gb": 40,
+  "dns": "palworld.play.example.org",
+  "ports": [{"proto": "udp", "from": 8211, "to": 8211}],
+  "lifecycle": {
+    "idle_minutes": 15,
+    "max_hours": 12,
+    "checkpoint_minutes": 30,
+    "start_timeout_minutes": 20
+  }
+}

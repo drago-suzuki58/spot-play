@@ -75,3 +75,66 @@ def test_main_returns_nonzero_when_unreachable(capsys):
     port = sock.getsockname()[1]
     sock.close()
     assert sp_probe.main(["mcping", str(port)]) == 1
+
+
+@pytest.fixture
+def traffic_file(monkeypatch, tmp_path):
+    path = tmp_path / "traffic.json"
+    monkeypatch.setattr(sp_probe, "TRAFFIC_FILE", path)
+    monkeypatch.setattr(sp_probe.time, "monotonic", lambda: 130)
+    return path
+
+
+def _samples(before=100, after=3940, first=100, last=130):
+    return [
+        {"time": first, "bytes": {"udp:8211-8212": before}},
+        {"time": last, "bytes": {"udp:8211-8212": after}},
+    ]
+
+
+@pytest.mark.parametrize(("received", "expected"), [(100, 0), (3939, 0), (3940, 1), (4000, 1)])
+def test_traffic_threshold(traffic_file, received, expected):
+    traffic_file.write_text(json.dumps(_samples(after=received)))
+    assert sp_probe.traffic("udp", 8211) == expected
+
+
+@pytest.mark.parametrize(
+    "samples",
+    [
+        [],
+        _samples()[:1],
+        _samples(after=1),
+        _samples(last=0),
+        _samples(first=130),
+        _samples(first=0),
+        _samples(first=1, last=2),
+    ],
+)
+def test_traffic_unknown_is_not_idle(traffic_file, samples):
+    traffic_file.write_text(json.dumps(samples))
+    assert sp_probe.main(["traffic", "udp", "8211"]) == 1
+
+
+def test_traffic_missing_or_untracked_port(traffic_file):
+    assert sp_probe.main(["traffic", "udp", "8211"]) == 1
+    traffic_file.write_text(json.dumps(_samples()))
+    assert sp_probe.main(["traffic", "tcp", "8211"]) == 1
+    assert sp_probe.main(["traffic", "udp", "9999"]) == 1
+
+
+def test_traffic_custom_threshold(traffic_file, capsys):
+    traffic_file.write_text(json.dumps(_samples()))
+    assert sp_probe.main(["traffic", "udp", "8212", "--min-bytes-per-sec", "256"]) == 0
+    assert capsys.readouterr().out == "0\n"
+
+
+@pytest.mark.parametrize("rate", ["0", "-1", "nan", "inf"])
+def test_traffic_rejects_invalid_threshold(rate):
+    with pytest.raises(SystemExit):
+        sp_probe.main(["traffic", "udp", "8211", "--min-bytes-per-sec", rate])
+
+
+@pytest.mark.parametrize("received", [float("nan"), -1, True, "100"])
+def test_traffic_invalid_byte_count_is_unknown(traffic_file, received):
+    traffic_file.write_text(json.dumps(_samples(after=received)))
+    assert sp_probe.main(["traffic", "udp", "8211"]) == 1

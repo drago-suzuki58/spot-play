@@ -18,7 +18,7 @@ import boto3
 import discord_api
 import ed25519
 import views
-from controller import AlreadyRunning, Controller, LaunchError, SlotNotFound
+from controller import AlreadyRunning, BackupError, Controller, LaunchError, SlotNotFound
 from slot_contract import SlotError
 
 APPLICATION_ID = os.environ["DISCORD_APPLICATION_ID"]
@@ -199,10 +199,15 @@ def run_command(name: str, options: dict, user: str) -> dict:
         if name == "list":
             slots = ctl.list_slots()
             return views.slot_list([(s, ctl.running_instance(s) is not None) for s in slots])
+        if name == "backup":
+            slot, backup_name = options["slot"], options["name"]
+            return views.backup_saved(slot, backup_name, ctl.backup(slot, backup_name))
     except SlotNotFound as e:
         return views.error("Slotが見つかりません", f"`{e}`")
     except SlotError as e:
         return views.error("Slotの設定が正しくありません", f"`{e}`")
+    except BackupError as e:
+        return views.error("バックアップできませんでした", str(e))
     return views.error("未対応のコマンドです", f"`{name}`")
 
 

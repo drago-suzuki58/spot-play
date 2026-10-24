@@ -45,6 +45,20 @@ COMMANDS = [
                 "name": "list",
                 "description": "Slotの一覧を表示する",
             },
+            {
+                "type": 1,
+                "name": "backup",
+                "description": "最後に保存されたstateのバックアップを作る",
+                "options": [
+                    SLOT_OPTION,
+                    {
+                        "type": 3,
+                        "name": "name",
+                        "description": "バックアップ名（小文字の英数字とハイフン）",
+                        "required": True,
+                    },
+                ],
+            },
         ],
     }
 ]

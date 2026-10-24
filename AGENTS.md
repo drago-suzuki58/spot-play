@@ -19,6 +19,7 @@
 - 停止は必ず `Runner.stop()` を通す。例外は、保存失敗後の最終期限（`max_hours` + 1h）での強制shutdownだけ。
 - daemon（`run`）は終了するとsystemdがゲームごと止めるため、監視ループから戻らない。
 - stateの書き込み（checkpointとfinal）は `state.lock` で排他する。判定ロジックは `Monitor` に置き、pytestで検証する。
+- trafficのnftables操作はrootのRunnerだけが行う。ゲームユーザーにはnft・sudoの権限を与えず、観測失敗・古い観測を無人判定に使わない。
 - 確認: `uv run pytest`、`uvx --python 3.9 --with pytest pytest -p no:cacheprovider tests/test_runner.py tests/test_sp_probe.py`、`uv run ruff check .`
 
 ## Lambda
@@ -28,6 +29,7 @@
 - slot.jsonの検証は `runner/slot_contract.py` だけに書く。Runnerはこれをimportし、discord Lambdaのzipにも同じファイルを含める。
 - discord Lambdaの表示はComponents V2で `views.py` に集める。コマンド定義（`commands.py`）を変えたら `tools/discord-setup.py` で再登録する。
 - lockの削除は必ずVersionIdを指定する（並行する処理が作った新しいlockを消さないため）。
+- backupはコピー元のVersionIdを固定し、コピー先は `IfNoneMatch="*"` で上書きを拒否する。
 
 ## 一時ファイル
 
