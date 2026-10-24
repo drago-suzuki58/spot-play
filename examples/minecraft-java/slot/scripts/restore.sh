@@ -9,7 +9,8 @@ if [[ -n "${SP_STATE_FILE:-}" ]]; then
   tar --zstd -xf "$SP_STATE_FILE"
 fi
 
-if [[ ! -f "$SERVER_JAR" ]]; then
-  echo "$SERVER_JAR not found; base.tar.zst is required" >&2
+launcher=${SERVER_ARGS_FILE:-${SERVER_JAR:-server.jar}}
+if [[ ! -f "$launcher" ]]; then
+  echo "$launcher not found; base.tar.zst is required" >&2
   exit 1
 fi

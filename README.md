@@ -90,6 +90,22 @@ aws s3 cp base.tar.zst "s3://$B/slots/minecraft-vanilla/base.tar.zst"
 
 既存のSlotへ `aws s3 sync --delete` を使わないでください。保存済みの `state.tar.zst` が削除されます。
 
+### NeoForgeのMod構成
+
+Minecraft 1.21.1用のNeoForgeサーバーも、同じMinecraft Java Slotを使えます。baseの作成にはJava 21・curl・tar・zstdが必要です。
+
+```bash
+# server-pack/には専用サーバー対応のmods/・config/・追加データなどを置く
+MINECRAFT_EULA=true bash examples/minecraft-java/make-neoforge-base.sh base.tar.zst 21.1.215 server-pack/
+```
+
+- `slot.env` に `JAVA_VERSION=21`、`SERVER_ARGS_FILE=libraries/net/neoforged/neoforge/21.1.215/unix_args.txt` を設定します。`SERVER_ARGS_FILE` が空なら従来どおり `SERVER_JAR` を使用します。
+- Javaヒープを固定する場合は `HEAP_MB` にMiB単位で指定します。空なら従来の `HEAP_RATIO` で計算します。OSやJavaのヒープ外メモリにも余裕を残してください。
+- ゲーム・NeoForge・Modのバージョンを合わせ、描画などのクライアント専用Modはサーバー用のコピーから外します。既存ワールドを開く前に、新規ワールドで依存関係と起動を確認してください。
+- 既存ワールドはディレクトリ全体を `world/` としてstateに含め、`server.properties` の `level-name` と合わせます。ホストの `level.dat` 内のPlayerと `playerdata` に差がないかも確認してください。
+- Modが更新する設定や追加データは `STATE_PATHS` に加えます。RCONパスワードを含む `server.properties`、ログ、再生成可能な遠景キャッシュやMod独自のバックアップはstateに含めないでください。
+- `make-neoforge-base.sh` は公式MavenのSHA256でインストーラーを検証します。Modの選別・導入、ワールド移行やその互換性検証は自動では行いません。
+
 ### Palworldの例
 
 `examples/palworld/slot/` を作業用ディレクトリにコピーし、`slot.json` の `dns` と `slot.env` の `SERVER_PASSWORD` を設定してから、`slots/palworld/` へアップロードしてください。パスワードを設定したファイルはコミットしないでください。

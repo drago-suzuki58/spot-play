@@ -28,9 +28,21 @@ else
   set_prop white-list false
 fi
 
-heap_mb=$(awk -v m="$SP_MEM_MB" -v r="$HEAP_RATIO" 'BEGIN { printf "%d", m * r }')
+heap_mb=${HEAP_MB:-}
+if [[ -z "$heap_mb" ]]; then
+  heap_mb=$(awk -v m="$SP_MEM_MB" -v r="$HEAP_RATIO" 'BEGIN { printf "%d", m * r }')
+fi
+if [[ ! "$heap_mb" =~ ^[1-9][0-9]*$ ]] || (( heap_mb >= SP_MEM_MB )); then
+  echo "heap must be positive and smaller than instance memory" >&2
+  exit 1
+fi
+if [[ -n "${SERVER_ARGS_FILE:-}" ]]; then
+  launch_args=("@$SERVER_ARGS_FILE")
+else
+  launch_args=(-jar "$SERVER_JAR")
+fi
 mkdir -p logs
-setsid nohup java "-Xms${heap_mb}M" "-Xmx${heap_mb}M" -jar "$SERVER_JAR" nogui \
+setsid nohup java "-Xms${heap_mb}M" "-Xmx${heap_mb}M" "${launch_args[@]}" nogui \
   >> logs/console.log 2>&1 < /dev/null &
 pid=$!
 echo "$pid" > server.pid
