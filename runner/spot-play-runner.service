@@ -1,0 +1,12 @@
+[Unit]
+Description=spot-play Runner
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/spot-play/runner/spot_play_runner.py run
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

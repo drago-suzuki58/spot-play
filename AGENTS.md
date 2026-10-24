@@ -1,0 +1,23 @@
+# spot-play 開発ルール
+
+設計の正本は人間が管理する非公開の設計ドキュメント。決定事項・契約・エージェントへの指示に従う。エージェントは設計ドキュメントを編集しない。更新が必要な内容は人間に報告する。
+
+## 守ること
+
+- Runner・Lambda・Terraformにゲーム固有のロジックを書かない。ゲーム固有の処理は `examples/` のSlotスクリプトにだけ置く。
+- 契約（slot.json、Slotスクリプト、Runnerイベント、S3レイアウト）を変える場合は事前に人間へ確認する。
+- `ec2-dns-sync` はspot-playのコードやタグ（`Slot`, `ManagedBy`）に依存させない。
+- 秘密情報をコード・tfvars・Terraform state・ログ・コミットに含めない。EC2にDiscord / Cloudflareのトークンを渡さない。
+- IAMは最小権限で書き、付けられるものにはタグ条件を付ける。
+- `.tf` に `profile` を書かない。Terraform stateはローカル（`terraform/terraform.tfstate`、gitignore済み）。
+- AWS操作は `AWS_PROFILE=drsz-readonly` を基本とする。apply・リソース作成は `drsz-admin` で行ってよい（2026-10-24 人間が許可）。
+
+## Runner
+
+- `runner/spot_play_runner.py` はAL2023標準のPython 3.9で動かす。標準ライブラリとAWS CLIだけを使い、3.9で使えない構文を書かない。
+- 停止は必ず `Runner.stop()` を通す。daemon（`run`）は終了するとsystemdがゲームごと止めるため、監視ループから戻らない。
+- 確認: `uv run pytest`、`uvx --python 3.9 --with pytest pytest -p no:cacheprovider`、`uv run ruff check .`
+
+## 一時ファイル
+
+検証用のbase、SSM補助スクリプトなどは `.dev/` に置く。

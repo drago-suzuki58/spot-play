@@ -1,0 +1,15 @@
+{
+  "instance_types": ["m9g.large", "m8g.large", "m7g.large"],
+  "allow_on_demand_fallback": true,
+  "disk_gb": 30,
+  "dns": "vanilla.play.drsz.org",
+  "ports": [
+    { "proto": "tcp", "from": 25565, "to": 25565 }
+  ],
+  "lifecycle": {
+    "idle_minutes": 15,
+    "max_hours": 12,
+    "checkpoint_minutes": 30,
+    "start_timeout_minutes": 20
+  }
+}

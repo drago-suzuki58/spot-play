@@ -1,0 +1,19 @@
+[project]
+name = "spot-play"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "ruff>=0.17.2",
+]
+
+[tool.ruff]
+line-length = 100
+# RunnerはAL2023標準のPython 3.9で動かす
+target-version = "py39"
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B"]

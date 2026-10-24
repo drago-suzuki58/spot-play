@@ -1,0 +1,34 @@
+#!/bin/bash
+# Runnerを取得してsystemdで起動する。Slot名はインスタンスタグから取得する
+set -euo pipefail
+
+# 失敗したまま放置されないよう、調査用の猶予を置いて終了する
+trap 'echo "user-data failed; shutting down in 10 minutes" >&2; shutdown -h +10' ERR
+
+BUCKET='${bucket}'
+RUNNER_DIR=/opt/spot-play/runner
+
+TOKEN=$(curl -sSf -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+imds() { curl -sSf -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+
+SLOT=$(imds tags/instance/Slot)
+REGION=$(imds placement/region)
+
+dnf install -y zstd
+
+id spotplay >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/spotplay --shell /sbin/nologin spotplay
+
+aws s3 cp --recursive --region "$REGION" "s3://$BUCKET/runner/" "$RUNNER_DIR/"
+chmod 0755 "$RUNNER_DIR/spot_play_runner.py"
+ln -sf "$RUNNER_DIR/spot_play_runner.py" /usr/local/bin/spot-play-runner
+
+mkdir -p /etc/spot-play
+cat > /etc/spot-play/runner.env <<EOF
+SP_BUCKET=$BUCKET
+SP_SLOT=$SLOT
+AWS_DEFAULT_REGION=$REGION
+EOF
+
+cp "$RUNNER_DIR/spot-play-runner.service" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now spot-play-runner.service
