@@ -2,7 +2,7 @@
 
 必要なときだけEC2 Spot上にゲームサーバーを起動し、停止時にワールドなどの状態をS3へ保存する、自分用のオンデマンドゲームサーバー基盤です。
 
-現在はPhase 1（Runner単体）まで実装しています。インスタンスの起動は `tools/dev-launch.sh` による手動起動、停止はSSM Run Commandで行います。Discordからの操作、DNSの自動更新、アイドル時の自動停止、checkpoint、Spot中断時の保存はまだありません。
+現在はRunnerと停止・保存の安全装置まで実装しています。インスタンスの起動は `tools/dev-launch.sh` による手動起動、停止はSSM Run Commandで行います。Discordからの操作とDNSの自動更新はまだありません。
 
 ## 仕組み
 
@@ -11,7 +11,16 @@
 - 停止時はRunnerが `stop.sh` → `archive.sh` を実行し、`state.tar.zst` をS3へ上書きしてからインスタンスを終了（terminate）します。過去の世代はS3 Versioningで保持します。
 - ゲーム固有の処理はすべてSlotのスクリプトに書きます。例は `examples/minecraft-java/` にあります。
 
-起動から `max_hours`（既定12時間）が経つと自動で停止・保存します。
+停止し忘れやSpot中断に備えて、Runnerは次のように動きます。時間は `slot.json` の `lifecycle` で変更できます。
+
+| 状況 | 動作 |
+| --- | --- |
+| 接続人数0人が `idle_minutes`（既定15分）続いた | 停止・保存する。人数は `players.sh` で取得し、スクリプトがない・人数が不明な場合は判定しない |
+| 起動から `max_hours`（既定12時間）経過した | 停止・保存する |
+| 稼働中、`checkpoint_minutes`（既定30分）ごと | `checkpoint.sh` があれば稼働したままstateを保存する |
+| Spot中断の通知を受けた | 約100秒以内に停止・保存を試みる。間に合わなければ直前のcheckpointが残る |
+| 起動（restore・start）に失敗した | stateを上書きせずに終了する |
+| 保存に失敗した | 終了せず待機する。再度stopすると保存をやり直す。`max_hours` から1時間経つと保存せずに終了する |
 
 ## 必要なもの
 
@@ -64,6 +73,21 @@ SGを削除する場合は `tools/dev-launch.sh --delete-sg <slot>` を実行し
 ## Slotの書き方
 
 `slot.json`・`slot.env`・スクリプトの書き方は `examples/minecraft-java/slot/` を参考にしてください。
+
+`players.sh` からは、Runnerが用意する `sp-probe` で接続人数を取得できます。
+
+```bash
+sp-probe mcping <port>   # Minecraft Server List Ping
+sp-probe a2s <port>      # Steam A2S_INFO
+```
+
+## Spot中断の模擬
+
+AWS FISの実験テンプレートを用意しています。`ManagedBy=spot-play` タグを持つ稼働中のSpotインスタンスから1台を選び、2分後に中断します。対象を選べないため、インスタンスが1台だけのときに使ってください。
+
+```bash
+aws fis start-experiment --experiment-template-id "$(terraform -chdir=terraform output -raw fis_spot_interruption_template_id)"
+```
 
 ## 開発
 

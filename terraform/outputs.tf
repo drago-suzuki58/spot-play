@@ -9,3 +9,7 @@ output "bucket" {
 output "launch_template_id" {
   value = aws_launch_template.runner.id
 }
+
+output "fis_spot_interruption_template_id" {
+  value = aws_fis_experiment_template.spot_interruption.id
+}

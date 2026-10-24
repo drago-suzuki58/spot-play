@@ -19,8 +19,9 @@ dnf install -y zstd
 id spotplay >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/spotplay --shell /sbin/nologin spotplay
 
 aws s3 cp --recursive --region "$REGION" "s3://$BUCKET/runner/" "$RUNNER_DIR/"
-chmod 0755 "$RUNNER_DIR/spot_play_runner.py"
+chmod 0755 "$RUNNER_DIR/spot_play_runner.py" "$RUNNER_DIR/sp_probe.py"
 ln -sf "$RUNNER_DIR/spot_play_runner.py" /usr/local/bin/spot-play-runner
+ln -sf "$RUNNER_DIR/sp_probe.py" /usr/local/bin/sp-probe
 
 mkdir -p /etc/spot-play
 cat > /etc/spot-play/runner.env <<EOF

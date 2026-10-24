@@ -15,7 +15,9 @@
 ## Runner
 
 - `runner/spot_play_runner.py` はAL2023標準のPython 3.9で動かす。標準ライブラリとAWS CLIだけを使い、3.9で使えない構文を書かない。
-- 停止は必ず `Runner.stop()` を通す。daemon（`run`）は終了するとsystemdがゲームごと止めるため、監視ループから戻らない。
+- 停止は必ず `Runner.stop()` を通す。例外は、保存失敗後の最終期限（`max_hours` + 1h）での強制shutdownだけ。
+- daemon（`run`）は終了するとsystemdがゲームごと止めるため、監視ループから戻らない。
+- stateの書き込み（checkpointとfinal）は `state.lock` で排他する。判定ロジックは `Monitor` に置き、pytestで検証する。
 - 確認: `uv run pytest`、`uvx --python 3.9 --with pytest pytest -p no:cacheprovider`、`uv run ruff check .`
 
 ## 一時ファイル

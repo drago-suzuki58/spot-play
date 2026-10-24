@@ -11,21 +11,28 @@ import argparse
 import fcntl
 import json
 import logging
+import math
 import os
 import pwd
 import shutil
 import signal
 import subprocess
+import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import IO
 
 CONF_FILE = Path("/etc/spot-play/runner.env")
 CACHE_ROOT = Path("/var/lib/spot-play")
 WORK_ROOT = Path("/srv/spot-play")
 RUN_DIR = Path("/run/spot-play")
-STOP_LOCK = RUN_DIR / "stop.lock"
-READY_FLAG = RUN_DIR / "ready"
+STOP_LOCK = RUN_DIR / "stop.lock"  # 停止処理の多重実行を防ぐ
+STATE_LOCK = RUN_DIR / "state.lock"  # checkpointとfinalの書き込みを排他する
+READY_FLAG = RUN_DIR / "ready"  # 起動が完了した
+STOPPING_FLAG = RUN_DIR / "stopping"  # 停止処理を始めた（以後idle判定とcheckpointをしない）
+STOP_RESULT = RUN_DIR / "stop-result"  # stop.shの結果。再試行時に引き継ぐ
 
 GAME_USER = "spotplay"
 EVENT_SOURCE = "spot-play.runner"
@@ -37,9 +44,15 @@ LIFECYCLE_DEFAULTS = {
     "checkpoint_minutes": 30,
     "start_timeout_minutes": 20,
 }
-STOP_TIMEOUT_SECONDS = 600
-UPLOAD_ATTEMPTS = 3
 MONITOR_INTERVAL_SECONDS = 5
+PLAYERS_INTERVAL_SECONDS = 30
+PLAYERS_TIMEOUT_SECONDS = 20
+STOP_TIMEOUT_SECONDS = 600
+CHECKPOINT_TIMEOUT_SECONDS = 600
+SPOT_DEADLINE_SECONDS = 100  # 中断通知から保存を諦めるまで
+SPOT_STOP_TIMEOUT_SECONDS = 30
+SAVE_FAILED_GRACE_SECONDS = 3600  # 保存失敗後、max_hoursを超えて人間の判断を待つ時間
+UPLOAD_ATTEMPTS = 3
 SCRIPT_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 
 log = logging.getLogger("spot-play-runner")
@@ -100,11 +113,50 @@ def load_slot_json(text: str) -> dict:
     unknown = set(lifecycle) - set(LIFECYCLE_DEFAULTS)
     if unknown:
         raise SlotError(f"unknown lifecycle keys: {sorted(unknown)}")
+    for key, value in lifecycle.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise SlotError(f"lifecycle.{key} must be a positive number")
 
     slot["lifecycle"] = {**LIFECYCLE_DEFAULTS, **lifecycle}
     slot.setdefault("allow_on_demand_fallback", False)
     slot.setdefault("disk_gb", 30)
     return slot
+
+
+class Monitor:
+    """監視ループの判定。時刻（秒）と観測値を受け取り、次にすべきことを返す。"""
+
+    def __init__(self, lifecycle: dict, started: float) -> None:
+        self.idle_seconds = lifecycle["idle_minutes"] * 60
+        self.max_seconds = lifecycle["max_hours"] * 3600
+        self.checkpoint_seconds = lifecycle["checkpoint_minutes"] * 60
+        self.started = started
+        self.last_checkpoint = started
+        self.idle_since: float | None = None
+
+    def observe_players(self, now: float, count: int | None) -> None:
+        # 人数が不明なときはアイドルとみなさない
+        if count == 0:
+            if self.idle_since is None:
+                self.idle_since = now
+        else:
+            self.idle_since = None
+
+    def next_action(self, now: float, stopping: bool) -> str | None:
+        """ "shutdown" / "max_uptime" / "idle" / "checkpoint" / None を返す。"""
+        uptime = now - self.started
+        if uptime >= self.max_seconds + SAVE_FAILED_GRACE_SECONDS:
+            return "shutdown"
+        if stopping:
+            return None
+        if uptime >= self.max_seconds:
+            return "max_uptime"
+        if self.idle_since is not None and now - self.idle_since >= self.idle_seconds:
+            return "idle"
+        if now - self.last_checkpoint >= self.checkpoint_seconds:
+            self.last_checkpoint = now
+            return "checkpoint"
+        return None
 
 
 def imds(path: str) -> str:
@@ -123,8 +175,10 @@ def imds(path: str) -> str:
         return response.read().decode()
 
 
-def aws(*args: str) -> str:
-    result = subprocess.run(["aws", *args], check=True, stdout=subprocess.PIPE, text=True)
+def aws(*args: str, timeout: float | None = None) -> str:
+    result = subprocess.run(
+        ["aws", *args], check=True, stdout=subprocess.PIPE, text=True, timeout=timeout
+    )
     return result.stdout
 
 
@@ -140,6 +194,30 @@ def arch() -> str:
     return {"aarch64": "arm64"}.get(machine, machine)
 
 
+def remaining(deadline: float | None) -> float | None:
+    return None if deadline is None else max(deadline - time.monotonic(), 0)
+
+
+def try_lock(path: Path, wait_until: float | None = None) -> IO | None:
+    """排他ロックを取る。wait_untilまで（Noneなら待たずに）取れなければNone。"""
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(path, "w")  # noqa: SIM115  呼び出し側が保持・解放する
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except BlockingIOError:
+            if wait_until is None or time.monotonic() >= wait_until:
+                lock.close()
+                return None
+            time.sleep(1)
+
+
+def shutdown() -> None:
+    log.info("shutting down")
+    subprocess.run(["shutdown", "-h", "now"], check=True)
+
+
 class Runner:
     def __init__(self) -> None:
         conf = parse_env(CONF_FILE.read_text())
@@ -151,7 +229,7 @@ class Runner:
         self.scripts_dir = self.cache_dir / "scripts"
         self.out_dir = self.cache_dir / "out"
         self.work_dir = WORK_ROOT / self.slot
-        self._stop_lock = None
+        self._stop_lock: IO | None = None
 
     @property
     def state_key(self) -> str:
@@ -164,7 +242,8 @@ class Runner:
 
     def run(self) -> None:
         """daemon本体。起動に失敗した場合は保存せずに終了する。"""
-        READY_FLAG.unlink(missing_ok=True)
+        for flag in (READY_FLAG, STOPPING_FLAG, STOP_RESULT):
+            flag.unlink(missing_ok=True)
         try:
             self.prepare()
             config = self.slot_config()
@@ -207,38 +286,135 @@ class Runner:
             if path.is_file():
                 files[key] = str(path)
 
-        if self.run_script("restore.sh", extra_env=files, timeout=deadline - time.monotonic()) != 0:
+        if self.run_script("restore.sh", extra_env=files, timeout=remaining(deadline)) != 0:
             raise StartError("restore.sh failed")
         for path in files.values():
             os.unlink(path)  # 展開後は不要
 
-        if self.run_script("start.sh", timeout=deadline - time.monotonic()) != 0:
+        if self.run_script("start.sh", timeout=remaining(deadline)) != 0:
             raise StartError("start.sh failed")
+
+    # --- 監視 ---
 
     def monitor(self, config: dict) -> None:
         # このプロセスが終了するとsystemdがゲームごと止めてしまうため、戻らない
-        started = time.monotonic()
-        max_seconds = config["lifecycle"]["max_hours"] * 3600
-        stop_requested = False
+        monitor = Monitor(config["lifecycle"], time.monotonic())
+        next_players = 0.0
+        checkpoint_thread: threading.Thread | None = None
         while True:
-            if not stop_requested and time.monotonic() - started >= max_seconds:
-                stop_requested = True
-                self.stop("max_uptime")
+            try:
+                now = time.monotonic()
+                stopping = STOPPING_FLAG.exists()
+                if not stopping and self.spot_interruption_scheduled():
+                    log.warning("spot interruption notice received")
+                    self.stop("spot_interruption", deadline=now + SPOT_DEADLINE_SECONDS)
+                    continue
+
+                if not stopping and now >= next_players:
+                    next_players = now + PLAYERS_INTERVAL_SECONDS
+                    monitor.observe_players(now, self.count_players())
+
+                action = monitor.next_action(now, stopping)
+                if action == "shutdown":
+                    log.error("save did not complete by max_hours + grace; shutting down")
+                    self.put_event("RunnerError", message="shutdown without saving")
+                    shutdown()
+                elif action == "checkpoint":
+                    if checkpoint_thread is None or not checkpoint_thread.is_alive():
+                        checkpoint_thread = threading.Thread(target=self.checkpoint, daemon=True)
+                        checkpoint_thread.start()
+                elif action is not None:
+                    self.stop(action)
+            except Exception:
+                log.exception("monitor error")
             time.sleep(MONITOR_INTERVAL_SECONDS)
+
+    def spot_interruption_scheduled(self) -> bool:
+        try:
+            imds("spot/instance-action")
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                log.warning("failed to check spot interruption: %s", e)
+            return False
+        except OSError as e:
+            log.warning("failed to check spot interruption: %s", e)
+            return False
+
+    def count_players(self) -> int | None:
+        """players.shの人数。スクリプトがない・失敗した・解釈できない場合はNone。"""
+        proc = self._spawn("players.sh", stdout=subprocess.PIPE)
+        if proc is None:
+            return None
+        try:
+            out, _ = proc.communicate(timeout=PLAYERS_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            log.warning("players.sh timed out")
+            return None
+        if proc.returncode != 0:
+            return None
+        try:
+            return int(out.strip())
+        except ValueError:
+            log.warning("players.sh printed non-integer: %r", out)
+            return None
+
+    def checkpoint(self) -> None:
+        """稼働中のstateを保存する。停止処理と重なる場合は何もしない。"""
+        if not (self.scripts_dir / "checkpoint.sh").is_file():
+            return
+        state_lock = try_lock(STATE_LOCK)
+        if state_lock is None:
+            return
+        archive = self.out_dir / "checkpoint.tar.zst"
+        try:
+            if STOPPING_FLAG.exists():
+                return
+            archive.unlink(missing_ok=True)
+            rc = self.run_script(
+                "checkpoint.sh", [str(archive)], timeout=CHECKPOINT_TIMEOUT_SECONDS
+            )
+            if rc != 0 or not archive.is_file():
+                self.put_event("CheckpointFailed", message=f"checkpoint.sh failed (exit {rc})")
+                return
+            metadata = {
+                "kind": "checkpoint",
+                "clean": "false",
+                "reason": "checkpoint",
+                "instance-id": self.instance_id,
+            }
+            version_id = self.upload_state(archive, metadata)
+            if version_id is None:
+                self.put_event("CheckpointFailed", message="upload failed")
+            else:
+                self.put_event("CheckpointSaved", reason="checkpoint", version_id=version_id)
+        finally:
+            archive.unlink(missing_ok=True)
+            state_lock.close()
 
     # --- 停止 ---
 
-    def stop(self, reason: str, force: bool = False, message: str | None = None) -> bool:
-        """唯一の停止経路。多重に呼ばれても最初の1回だけが処理する。"""
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
-        lock = open(STOP_LOCK, "w")  # noqa: SIM115  終了までロックを保持する
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
+    def stop(
+        self,
+        reason: str,
+        force: bool = False,
+        message: str | None = None,
+        deadline: float | None = None,
+    ) -> bool:
+        """停止経路。多重に呼ばれても同時に処理するのは1つだけ。
+
+        保存に失敗した場合はshutdownせずFalseを返す（再実行できる）。
+        deadline（time.monotonic基準）を過ぎたら保存を諦めてshutdownする。
+        """
+        lock = try_lock(STOP_LOCK)
+        if lock is None:
             log.info("stop already in progress")
             return True
         self._stop_lock = lock
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        STOPPING_FLAG.touch()
 
         log.info("stopping: reason=%s force=%s", reason, force)
         if reason == "start_failed":
@@ -250,57 +426,94 @@ class Runner:
         elif not READY_FLAG.exists():
             # 起動途中の状態でstateを上書きしない
             log.warning("runner is not ready: skip saving")
-        elif not self.save_final(reason):
+        elif not self.save_final(reason, deadline) and deadline is None:
             self._stop_lock = None
             lock.close()
             return False
 
-        log.info("shutting down")
-        subprocess.run(["shutdown", "-h", "now"], check=True)
+        shutdown()
         return True
 
-    def save_final(self, reason: str) -> bool:
-        clean = self.run_script("stop.sh", timeout=STOP_TIMEOUT_SECONDS) == 0
-
-        archive = self.out_dir / "state.tar.zst"
-        archive.unlink(missing_ok=True)
-        rc = self.run_script("archive.sh", [str(archive)])
-        if rc != 0 or not archive.is_file():
-            self.put_event("SaveFailed", reason=reason, message=f"archive.sh failed (exit {rc})")
+    def save_final(self, reason: str, deadline: float | None) -> bool:
+        # 進行中のcheckpointが終わるのを待つ
+        state_lock = try_lock(STATE_LOCK, wait_until=math.inf if deadline is None else deadline)
+        if state_lock is None:
+            self.put_event("SaveFailed", reason=reason, message="checkpoint did not finish in time")
             return False
+        try:
+            if STOP_RESULT.exists():
+                clean = STOP_RESULT.read_text() == "clean"
+                log.info("reuse previous stop.sh result: clean=%s", clean)
+            else:
+                timeout = STOP_TIMEOUT_SECONDS
+                if deadline is not None:
+                    timeout = min(SPOT_STOP_TIMEOUT_SECONDS, remaining(deadline))
+                clean = self.run_script("stop.sh", timeout=timeout) == 0
+                STOP_RESULT.write_text("clean" if clean else "unclean")
 
-        metadata = {
-            "kind": "final",
-            "clean": "true" if clean else "false",
-            "reason": reason,
-            "instance-id": self.instance_id,
-        }
-        version_id = self.upload_state(archive, metadata)
-        if version_id is None:
-            self.put_event("SaveFailed", reason=reason, message="upload failed")
-            return False
+            archive = self.out_dir / "state.tar.zst"
+            archive.unlink(missing_ok=True)
+            rc = self.run_script("archive.sh", [str(archive)], timeout=remaining(deadline))
+            if rc != 0 or not archive.is_file():
+                self.put_event(
+                    "SaveFailed", reason=reason, message=f"archive.sh failed (exit {rc})"
+                )
+                return False
 
-        self.put_event("StateSaved", reason=reason, version_id=version_id)
-        return True
+            metadata = {
+                "kind": "final",
+                "clean": "true" if clean else "false",
+                "reason": reason,
+                "instance-id": self.instance_id,
+            }
+            version_id = self.upload_state(archive, metadata, deadline)
+            if version_id is None:
+                self.put_event("SaveFailed", reason=reason, message="upload failed")
+                return False
 
-    def upload_state(self, path: Path, metadata: dict[str, str]) -> str | None:
-        """stateをアップロードし、書き込みを確認できたらVersionIdを返す。"""
+            self.put_event("StateSaved", reason=reason, version_id=version_id)
+            return True
+        finally:
+            state_lock.close()
+
+    def upload_state(
+        self, path: Path, metadata: dict[str, str], deadline: float | None = None
+    ) -> str | None:
+        """stateをアップロードし、書き込みを確認できたらVersionIdを返す。
+
+        途中で打ち切った場合も、既存のオブジェクトは置き換わらない。
+        """
         url = f"s3://{self.bucket}/{self.state_key}"
         meta_arg = ",".join(f"{k}={v}" for k, v in metadata.items())
         for attempt in range(1, UPLOAD_ATTEMPTS + 1):
             try:
-                aws("s3", "cp", "--only-show-errors", "--metadata", meta_arg, str(path), url)
-                head = json.loads(
-                    aws("s3api", "head-object", "--bucket", self.bucket, "--key", self.state_key)
-                )
+                aws(
+                    "s3", "cp", "--only-show-errors", "--metadata", meta_arg, str(path), url,
+                    timeout=remaining(deadline),
+                )  # fmt: skip
+                head_args = [
+                    "s3api",
+                    "head-object",
+                    "--bucket",
+                    self.bucket,
+                    "--key",
+                    self.state_key,
+                ]
+                head = json.loads(aws(*head_args, timeout=remaining(deadline)))
                 if head.get("Metadata", {}).get("instance-id") == self.instance_id:
-                    log.info("state saved: version_id=%s", head.get("VersionId"))
-                    return head.get("VersionId")
+                    log.info(
+                        "state saved: kind=%s version_id=%s", metadata["kind"], head["VersionId"]
+                    )
+                    return head["VersionId"]
                 log.error("uploaded state has unexpected metadata: %s", head.get("Metadata"))
+            except subprocess.TimeoutExpired:
+                log.error("upload timed out at the deadline")
+                return None
             except subprocess.CalledProcessError as e:
                 log.error("upload attempt %d failed: %s", attempt, e)
-            if attempt < UPLOAD_ATTEMPTS:
-                time.sleep(5 * attempt)
+            left = remaining(deadline)
+            if attempt < UPLOAD_ATTEMPTS and left != 0:
+                time.sleep(5 * attempt if left is None else min(5 * attempt, left))
         return None
 
     # --- 共通 ---
@@ -319,6 +532,30 @@ class Runner:
         )
         return env
 
+    def _spawn(
+        self,
+        name: str,
+        args: list[str] | None = None,
+        extra_env: dict[str, str] | None = None,
+        as_root: bool = False,
+        stdout: int | None = None,
+    ) -> subprocess.Popen | None:
+        path = self.scripts_dir / name
+        if not path.is_file():
+            return None
+        env = self.script_env(as_root)
+        env.update(extra_env or {})
+        user = {} if as_root else {"user": GAME_USER, "group": GAME_USER, "extra_groups": []}
+        return subprocess.Popen(
+            ["/bin/bash", str(path), *(args or [])],
+            cwd=self.work_dir,
+            env=env,
+            stdout=stdout,
+            text=True,
+            start_new_session=True,
+            **user,
+        )
+
     def run_script(
         self,
         name: str,
@@ -328,23 +565,12 @@ class Runner:
         timeout: float | None = None,
     ) -> int | None:
         """Slotスクリプトを実行して終了コードを返す。スクリプトがなければNone、タイムアウトは124。"""
-        path = self.scripts_dir / name
-        if not path.is_file():
+        proc = self._spawn(name, args, extra_env, as_root)
+        if proc is None:
             return None
-        env = self.script_env(as_root)
-        env.update(extra_env or {})
-        user = {} if as_root else {"user": GAME_USER, "group": GAME_USER, "extra_groups": []}
-
         log.info("running %s", name)
-        proc = subprocess.Popen(
-            ["/bin/bash", str(path), *(args or [])],
-            cwd=self.work_dir,
-            env=env,
-            start_new_session=True,
-            **user,
-        )
         try:
-            rc = proc.wait(timeout=max(timeout, 0) if timeout is not None else None)
+            rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             log.error("%s timed out", name)
             os.killpg(proc.pid, signal.SIGKILL)
