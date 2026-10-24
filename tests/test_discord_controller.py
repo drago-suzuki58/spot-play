@@ -1,0 +1,229 @@
+import io
+import itertools
+import json
+from datetime import datetime, timedelta, timezone
+
+import controller as ctl
+import pytest
+from botocore.exceptions import ClientError
+from slot_contract import SlotError
+
+
+def _client_error(code):
+    return ClientError({"Error": {"Code": code, "Message": code}}, "op")
+
+
+class FakeS3:
+    """バージョニング有効なバケットの最小限の模倣。"""
+
+    def __init__(self):
+        self.versions = {}  # key -> [(version_id, body)]
+        self.ids = itertools.count(1)
+
+    def put_object(self, Bucket, Key, Body, IfNoneMatch=None, **_):
+        if IfNoneMatch == "*" and self.versions.get(Key):
+            raise _client_error("PreconditionFailed")
+        version_id = f"v{next(self.ids)}"
+        self.versions.setdefault(Key, []).append((version_id, Body))
+        return {"VersionId": version_id}
+
+    def get_object(self, Bucket, Key):
+        if not self.versions.get(Key):
+            raise _client_error("NoSuchKey")
+        version_id, body = self.versions[Key][-1]
+        return {"Body": io.BytesIO(body), "VersionId": version_id}
+
+    def delete_object(self, Bucket, Key, VersionId):
+        self.versions[Key] = [v for v in self.versions.get(Key, []) if v[0] != VersionId]
+
+
+class FakeEC2:
+    def __init__(self, states=None, failures=()):
+        self.states = states or {}
+        self.failures = set(failures)  # (market, type, subnet)
+        self.launched = []
+
+    def describe_instances(self, InstanceIds):
+        state = self.states.get(InstanceIds[0])
+        if state is None:
+            raise _client_error("InvalidInstanceID.NotFound")
+        return {
+            "Reservations": [
+                {"Instances": [{"InstanceId": InstanceIds[0], "State": {"Name": state}}]}
+            ]
+        }
+
+    def describe_instance_types(self, InstanceTypes):
+        return {
+            "InstanceTypes": [
+                {"InstanceType": t, "ProcessorInfo": {"SupportedArchitectures": ["arm64"]}}
+                for t in InstanceTypes
+            ]
+        }
+
+    def run_instances(self, **params):
+        market = "spot" if "InstanceMarketOptions" in params else "on-demand"
+        key = (market, params["InstanceType"], params["SubnetId"])
+        self.launched.append(params)
+        if key in self.failures:
+            raise _client_error("InsufficientInstanceCapacity")
+        return {"Instances": [{"InstanceId": f"i-{len(self.launched)}"}]}
+
+
+def _controller(s3=None, ec2=None):
+    return ctl.Controller(
+        s3=s3 or FakeS3(),
+        ec2=ec2 or FakeEC2(),
+        ssm=None,
+        bucket="b",
+        launch_template_id="lt-1",
+        vpc_id="vpc-1",
+        subnet_ids=["subnet-a", "subnet-c"],
+    )
+
+
+NOW = datetime(2026, 10, 24, 12, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("lock", "state", "stale"),
+    [
+        ({"instance_id": "i-1"}, "running", False),
+        ({"instance_id": "i-1"}, "pending", False),
+        ({"instance_id": "i-1"}, "terminated", True),
+        ({"instance_id": "i-1"}, None, True),
+        (
+            {"instance_id": None, "created_at": (NOW - timedelta(minutes=1)).isoformat()},
+            None,
+            False,
+        ),
+        ({"instance_id": None, "created_at": (NOW - timedelta(minutes=6)).isoformat()}, None, True),
+    ],
+)
+def test_lock_is_stale(lock, state, stale):
+    assert ctl.lock_is_stale(lock, state, NOW) is stale
+
+
+def test_acquire_lock_blocks_second_start():
+    c = _controller()
+    c.acquire_lock("mc", "alice")
+    with pytest.raises(ctl.AlreadyRunning) as e:
+        c.acquire_lock("mc", "bob")
+    assert e.value.instance_id is None
+
+
+def test_record_and_release_lock_leaves_no_versions():
+    s3 = FakeS3()
+    c = _controller(s3, FakeEC2({"i-1": "running"}))
+    version = c.acquire_lock("mc", "alice")
+    c.record_instance("mc", version, "i-1")
+    assert c.read_lock("mc")[0]["instance_id"] == "i-1"
+    with pytest.raises(ctl.AlreadyRunning) as e:
+        c.acquire_lock("mc", "bob")
+    assert e.value.instance_id == "i-1"
+
+    assert not c.release_lock("mc", "i-other")
+    assert c.release_lock("mc", "i-1")
+    assert s3.versions["slots/mc/lock"] == []
+
+
+def test_stale_lock_is_replaced():
+    ec2 = FakeEC2({"i-old": "terminated"})
+    c = _controller(ec2=ec2)
+    version = c.acquire_lock("mc", "alice")
+    c.record_instance("mc", version, "i-old")
+    c.acquire_lock("mc", "bob")
+    lock, _ = c.read_lock("mc")
+    assert lock["requested_by"] == "bob"
+    assert lock["instance_id"] is None
+
+
+def test_deleting_old_lock_version_keeps_newer_lock():
+    s3 = FakeS3()
+    c = _controller(s3)
+    old = c.acquire_lock("mc", "alice")
+    s3.versions["slots/mc/lock"].append(("v-new", json.dumps({"instance_id": "i-2"}).encode()))
+    c.delete_lock_version("mc", old)
+    assert c.read_lock("mc") == ({"instance_id": "i-2"}, "v-new")
+
+
+def test_diff_permissions():
+    current = [
+        {
+            "IpProtocol": "tcp",
+            "FromPort": 25565,
+            "ToPort": 25565,
+            "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
+        },
+        {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+        {"IpProtocol": "udp", "FromPort": 1, "ToPort": 1, "IpRanges": [{"CidrIp": "10.0.0.0/8"}]},
+    ]
+    ports = [
+        {"proto": "tcp", "from": 25565, "to": 25565},
+        {"proto": "udp", "from": 1, "to": 1},
+    ]
+    revoke, authorize = ctl.diff_permissions(current, ports)
+    assert [p["FromPort"] for p in revoke] == [22, 1]
+    assert authorize == [
+        {"IpProtocol": "udp", "FromPort": 1, "ToPort": 1, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+    ]
+
+
+def test_launch_plan_order():
+    plan = ctl.launch_plan(["a", "b"], ["s1", "s2"], allow_on_demand=True)
+    assert plan[:4] == [
+        ("spot", "a", "s1"),
+        ("spot", "a", "s2"),
+        ("spot", "b", "s1"),
+        ("spot", "b", "s2"),
+    ]
+    assert plan[4] == ("on-demand", "a", "s1")
+    assert len(ctl.launch_plan(["a", "b"], ["s1", "s2"], allow_on_demand=False)) == 4
+
+
+def test_common_architecture():
+    assert ctl.common_architecture({"a": ["arm64"], "b": ["arm64"]}) == "arm64"
+    assert ctl.common_architecture({"a": ["x86_64", "i386"]}) == "x86_64"
+    with pytest.raises(SlotError):
+        ctl.common_architecture({"a": ["arm64"], "b": ["x86_64"]})
+
+
+CONFIG = {
+    "instance_types": ["m9g.large", "m8g.large"],
+    "allow_on_demand_fallback": True,
+    "disk_gb": 30,
+    "dns": "mc.play.example.org",
+}
+
+
+def test_launch_falls_back_to_next_type_and_on_demand():
+    spot_all = {("spot", t, s) for t in CONFIG["instance_types"] for s in ("subnet-a", "subnet-c")}
+    ec2 = FakeEC2(failures=spot_all)
+    result = _controller(ec2=ec2).launch("mc", CONFIG, "sg-1")
+    assert result["market"] == "on-demand"
+    assert result["instance_type"] == "m9g.large"
+    assert len(ec2.launched) == 5
+    params = ec2.launched[-1]
+    assert params["ImageId"].endswith("al2023-ami-kernel-default-arm64")
+    tags = {t["Key"]: t["Value"] for t in params["TagSpecifications"][0]["Tags"]}
+    assert tags["ManagedBy"] == "spot-play"
+    assert tags["DnsName"] == "mc.play.example.org"
+
+
+def test_launch_without_fallback_raises():
+    spot_all = {("spot", t, s) for t in CONFIG["instance_types"] for s in ("subnet-a", "subnet-c")}
+    ec2 = FakeEC2(failures=spot_all)
+    with pytest.raises(ctl.LaunchError):
+        _controller(ec2=ec2).launch("mc", {**CONFIG, "allow_on_demand_fallback": False}, "sg-1")
+
+
+def test_malformed_instance_id_in_lock_is_stale():
+    class MalformedEC2(FakeEC2):
+        def describe_instances(self, InstanceIds):
+            raise _client_error("InvalidInstanceID.Malformed")
+
+    c = _controller(ec2=MalformedEC2())
+    version = c.acquire_lock("mc", "alice")
+    c.record_instance("mc", version, "i-bad")
+    c.acquire_lock("mc", "bob")
+    assert c.read_lock("mc")[0]["requested_by"] == "bob"

@@ -25,6 +25,9 @@
 
 - Python 3.12。Lambdaランタイム標準のboto3以外の依存を持たせない（Terraformの `archive_file` でディレクトリをそのままzip化する）。
 - `ec2-dns-sync` はモジュール `terraform/modules/ec2-dns-sync` とコード `lambdas/ec2-dns-sync` で完結させる。
+- slot.jsonの検証は `runner/slot_contract.py` だけに書く。Runnerはこれをimportし、discord Lambdaのzipにも同じファイルを含める。
+- discord Lambdaの表示はComponents V2で `views.py` に集める。コマンド定義（`commands.py`）を変えたら `tools/discord-setup.py` で再登録する。
+- lockの削除は必ずVersionIdを指定する（並行する処理が作った新しいlockを消さないため）。
 
 ## 一時ファイル
 

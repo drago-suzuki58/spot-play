@@ -21,6 +21,12 @@ set_prop server-port "$GAME_PORT"
 set_prop enable-rcon true
 set_prop rcon.port "$RCON_PORT"
 set_prop rcon.password "$rcon_password"
+# 26.3以降は white-list の既定値が true
+if [[ -n "${WHITELIST_PLAYERS:-}" ]]; then
+  set_prop white-list true
+else
+  set_prop white-list false
+fi
 
 heap_mb=$(awk -v m="$SP_MEM_MB" -v r="$HEAP_RATIO" 'BEGIN { printf "%d", m * r }')
 mkdir -p logs
@@ -36,5 +42,9 @@ while ! python3 "$scripts_dir/rcon.py" list > /dev/null 2>&1; do
     exit 1
   fi
   sleep 5
+done
+
+for player in ${WHITELIST_PLAYERS:-}; do
+  python3 "$scripts_dir/rcon.py" whitelist add "$player"
 done
 echo "server is ready"

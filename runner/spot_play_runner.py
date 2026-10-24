@@ -24,6 +24,8 @@ import urllib.request
 from pathlib import Path
 from typing import IO
 
+from slot_contract import SlotError, load_slot_json
+
 CONF_FILE = Path("/etc/spot-play/runner.env")
 CACHE_ROOT = Path("/var/lib/spot-play")
 WORK_ROOT = Path("/srv/spot-play")
@@ -38,12 +40,6 @@ GAME_USER = "spotplay"
 EVENT_SOURCE = "spot-play.runner"
 REQUIRED_SCRIPTS = ("restore.sh", "start.sh", "stop.sh", "archive.sh")
 CLI_STOP_REASONS = ("user", "idle", "max_uptime", "spot_interruption")
-LIFECYCLE_DEFAULTS = {
-    "idle_minutes": 15,
-    "max_hours": 12,
-    "checkpoint_minutes": 30,
-    "start_timeout_minutes": 20,
-}
 MONITOR_INTERVAL_SECONDS = 5
 PLAYERS_INTERVAL_SECONDS = 30
 PLAYERS_TIMEOUT_SECONDS = 20
@@ -56,10 +52,6 @@ UPLOAD_ATTEMPTS = 3
 SCRIPT_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 
 log = logging.getLogger("spot-play-runner")
-
-
-class SlotError(ValueError):
-    """Slotの内容が契約に合わない。"""
 
 
 class StartError(RuntimeError):
@@ -81,46 +73,6 @@ def parse_env(text: str) -> dict[str, str]:
             value = value[1:-1]
         values[key.strip()] = value
     return values
-
-
-def load_slot_json(text: str) -> dict:
-    """slot.jsonを検証し、省略値を補う。"""
-    slot = json.loads(text)
-    if not isinstance(slot, dict):
-        raise SlotError("slot.json must be an object")
-
-    types = slot.get("instance_types")
-    if not isinstance(types, list) or not types or not all(isinstance(t, str) for t in types):
-        raise SlotError("instance_types must be a non-empty list of strings")
-
-    if not isinstance(slot.get("dns"), str) or not slot["dns"]:
-        raise SlotError("dns is required")
-
-    ports = slot.get("ports")
-    if not isinstance(ports, list):
-        raise SlotError("ports must be a list")
-    for port in ports:
-        if (
-            not isinstance(port, dict)
-            or port.get("proto") not in ("tcp", "udp")
-            or not all(isinstance(port.get(k), int) for k in ("from", "to"))
-        ):
-            raise SlotError(f"invalid port: {port!r}")
-
-    lifecycle = slot.get("lifecycle", {})
-    if not isinstance(lifecycle, dict):
-        raise SlotError("lifecycle must be an object")
-    unknown = set(lifecycle) - set(LIFECYCLE_DEFAULTS)
-    if unknown:
-        raise SlotError(f"unknown lifecycle keys: {sorted(unknown)}")
-    for key, value in lifecycle.items():
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-            raise SlotError(f"lifecycle.{key} must be a positive number")
-
-    slot["lifecycle"] = {**LIFECYCLE_DEFAULTS, **lifecycle}
-    slot.setdefault("allow_on_demand_fallback", False)
-    slot.setdefault("disk_gb", 30)
-    return slot
 
 
 class Monitor:

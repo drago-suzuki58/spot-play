@@ -1,5 +1,4 @@
 import importlib.util
-import json
 from pathlib import Path
 
 import pytest
@@ -32,51 +31,6 @@ WITH_EQ=a=b
 def test_parse_env_rejects_invalid_line():
     with pytest.raises(ValueError):
         runner.parse_env("NOVALUE")
-
-
-def _slot(**overrides):
-    slot = {
-        "instance_types": ["m8g.large"],
-        "dns": "x.play.example.org",
-        "ports": [{"proto": "tcp", "from": 25565, "to": 25565}],
-    }
-    slot.update(overrides)
-    return json.dumps(slot)
-
-
-def test_load_slot_json_fills_defaults():
-    slot = runner.load_slot_json(_slot(lifecycle={"idle_minutes": 5}))
-    assert slot["allow_on_demand_fallback"] is False
-    assert slot["disk_gb"] == 30
-    assert slot["lifecycle"] == {
-        "idle_minutes": 5,
-        "max_hours": 12,
-        "checkpoint_minutes": 30,
-        "start_timeout_minutes": 20,
-    }
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"instance_types": []},
-        {"dns": ""},
-        {"ports": [{"proto": "icmp", "from": 1, "to": 1}]},
-        {"ports": [{"proto": "tcp", "from": "1", "to": 1}]},
-        {"lifecycle": {"idle": 1}},
-        {"lifecycle": {"max_hours": 0}},
-        {"lifecycle": {"max_hours": "1"}},
-        {"lifecycle": {"max_hours": True}},
-    ],
-)
-def test_load_slot_json_rejects_invalid(overrides):
-    with pytest.raises(runner.SlotError):
-        runner.load_slot_json(_slot(**overrides))
-
-
-def test_load_slot_json_accepts_fractional_lifecycle():
-    slot = runner.load_slot_json(_slot(lifecycle={"max_hours": 0.25}))
-    assert slot["lifecycle"]["max_hours"] == 0.25
 
 
 LIFECYCLE = {"idle_minutes": 15, "max_hours": 12, "checkpoint_minutes": 30}

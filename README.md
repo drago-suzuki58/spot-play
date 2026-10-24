@@ -2,7 +2,7 @@
 
 必要なときだけEC2 Spot上にゲームサーバーを起動し、停止時にワールドなどの状態をS3へ保存する、自分用のオンデマンドゲームサーバー基盤です。
 
-現在はRunner、停止・保存の安全装置、DNSの自動更新まで実装しています。インスタンスの起動は `tools/dev-launch.sh` による手動起動、停止はSSM Run Commandで行います。Discordからの操作はまだありません。
+Discordのスラッシュコマンドでゲームサーバーを起動・停止・状態確認でき、起動完了や停止・保存の結果はDiscordに通知されます。
 
 ## 仕組み
 
@@ -10,6 +10,8 @@
 - EC2は使い捨てです。起動時にRunnerがSlotを取得し、`setup.sh` → `restore.sh` → `start.sh` を実行します。
 - 停止時はRunnerが `stop.sh` → `archive.sh` を実行し、`state.tar.zst` をS3へ上書きしてからインスタンスを終了（terminate）します。過去の世代はS3 Versioningで保持します。
 - ゲーム固有の処理はすべてSlotのスクリプトに書きます。例は `examples/minecraft-java/` にあります。
+- Discordからの操作は `discord` Lambdaが受け付けます。Slotごとに1台だけ起動するよう `slots/<slot>/lock` で排他し、Security Group `spot-play-<slot>` を `slot.json` の `ports` に合わせて作成・同期します。
+- Spotは `instance_types` の順に各AZで試し、すべて容量不足などで起動できず `allow_on_demand_fallback` が有効ならオンデマンドで起動します。
 
 停止し忘れやSpot中断に備えて、Runnerは次のように動きます。時間は `slot.json` の `lifecycle` で変更できます。
 
@@ -36,6 +38,7 @@
 - Terraform 1.10以上
 - Python 3（ローカルのスクリプト実行用）
 - Cloudflareで管理しているDNSゾーン
+- Discord Application（Bot）。Botを対象のサーバーに招待し、通知チャンネルでメッセージを送信できる権限を付けておく
 
 ## 導入
 
@@ -45,8 +48,15 @@
    aws ssm put-parameter --type SecureString --name /ec2-dns-sync/cloudflare/api_token --value '<token>'
    ```
 
-2. `.env.example` を `.env` にコピーし、`TF_VAR_cloudflare_zone_id` にゾーンIDを設定します。
-3. Terraformを適用します。
+2. DiscordのBot TokenとPublic KeyをParameter Storeに登録します。
+
+   ```bash
+   aws ssm put-parameter --type SecureString --name /spot-play/discord/bot_token --value '<bot token>'
+   aws ssm put-parameter --type SecureString --name /spot-play/discord/public_key --value '<public key>'
+   ```
+
+3. `.env.example` を `.env` にコピーし、各値を設定します。`TF_VAR_discord_operator_role_id` を空にするとサーバーの全員が操作でき、ロールIDを設定するとそのロールを持つ人だけが操作できます。
+4. Terraformを適用します。
 
    ```bash
    set -a; source .env; set +a
@@ -55,7 +65,13 @@
    AWS_PROFILE=<admin-profile> terraform apply
    ```
 
-S3バケット `spot-play-<account_id>`、RunnerのIAMロール、Launch Template、S3 Gateway Endpoint、ec2-dns-sync Lambdaなどが作られます。
+S3バケット `spot-play-<account_id>`、RunnerのIAMロール、Launch Template、S3 Gateway Endpoint、discord Lambda、ec2-dns-sync Lambdaなどが作られます。
+
+5. スラッシュコマンドとInteractions Endpoint URLをDiscordに登録します。コマンドの定義を変えたときも再実行します。
+
+   ```bash
+   AWS_PROFILE=<admin-profile> uv run tools/discord-setup.py
+   ```
 
 ## Slotの準備（Minecraft Java Editionの例）
 
@@ -70,24 +86,20 @@ aws s3 cp --recursive examples/minecraft-java/slot/ "s3://$B/slots/minecraft-van
 aws s3 cp base.tar.zst "s3://$B/slots/minecraft-vanilla/base.tar.zst"
 ```
 
-`make-vanilla-base.sh` が表示するJavaのバージョンを `slot.env` の `JAVA_VERSION` に設定してください。接続先のホスト名やインスタンスタイプは `slot.json` で変更できます。
+`make-vanilla-base.sh` が表示するJavaのバージョンを `slot.env` の `JAVA_VERSION` に設定してください。接続を許可するプレイヤーは `slot.env` の `WHITELIST_PLAYERS` に書きます（空ならホワイトリストを無効にします。Minecraft 26.3以降は既定でホワイトリストが有効です）。接続先のホスト名やインスタンスタイプは `slot.json` で変更できます。
 
 既存のSlotへ `aws s3 sync --delete` を使わないでください。保存済みの `state.tar.zst` が削除されます。
 
-## 起動と停止
+## 使い方
 
-```bash
-# 起動（SG spot-play-<slot> を作成・同期してSpotインスタンスを起動する）
-AWS_PROFILE=<admin-profile> tools/dev-launch.sh minecraft-vanilla
+| コマンド | 動作 |
+| --- | --- |
+| `/spot start <slot>` | 起動する。接続できるようになると通知チャンネルに［停止］［状態］ボタン付きで通知する |
+| `/spot stop <slot> [force]` | 保存してから停止する。`force:true` なら保存せずに停止する |
+| `/spot status [slot]` | 状態（稼働中・停止中、接続先、最終保存）を表示する |
+| `/spot list` | Slotの一覧を表示する |
 
-# 停止（保存してからterminateする）
-aws ssm send-command --instance-ids <instance-id> --document-name AWS-RunShellScript \
-  --parameters 'commands=["spot-play-runner stop --reason user"]'
-```
-
-`dev-launch.sh` が表示するPublic IPに接続します。保存せずに止める場合は `spot-play-runner stop --force` を使います。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
-
-SGを削除する場合は `tools/dev-launch.sh --delete-sg <slot>` を実行します。
+DMや他のサーバーからの操作は受け付けません。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
 
 ## Slotの書き方
 
