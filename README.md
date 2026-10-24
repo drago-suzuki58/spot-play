@@ -2,7 +2,7 @@
 
 必要なときだけEC2 Spot上にゲームサーバーを起動し、停止時にワールドなどの状態をS3へ保存する、自分用のオンデマンドゲームサーバー基盤です。
 
-現在はRunnerと停止・保存の安全装置まで実装しています。インスタンスの起動は `tools/dev-launch.sh` による手動起動、停止はSSM Run Commandで行います。Discordからの操作とDNSの自動更新はまだありません。
+現在はRunner、停止・保存の安全装置、DNSの自動更新まで実装しています。インスタンスの起動は `tools/dev-launch.sh` による手動起動、停止はSSM Run Commandで行います。Discordからの操作はまだありません。
 
 ## 仕組み
 
@@ -22,21 +22,40 @@
 | 起動（restore・start）に失敗した | stateを上書きせずに終了する |
 | 保存に失敗した | 終了せず待機する。再度stopすると保存をやり直す。`max_hours` から1時間経つと保存せずに終了する |
 
+### DNS
+
+`ec2-dns-sync` Lambdaが、タグ `DnsName` を持つEC2の起動・終了に合わせてCloudflareのAレコード（TTLはタグ `DnsTtl`、既定60秒、プロキシなし）を作成・削除します。spot-playのインスタンスには `slot.json` の `dns` が設定されます。
+
+- レコードのcommentに所有インスタンスを記録し、削除は所有者が一致する場合だけ行います。同じ名前で新しいインスタンスが起動していれば、古いインスタンスの終了でレコードは消えません。
+- ec2-dns-syncが作成していない同名のAレコードがある場合は、上書きも削除もしません。
+- spot-playに依存しないため、Terraformモジュール `terraform/modules/ec2-dns-sync` として他のプロジェクトのEC2にも使えます。
+
 ## 必要なもの
 
 - AWSアカウントとAWS CLI（デフォルトVPCがあること）
 - Terraform 1.10以上
 - Python 3（ローカルのスクリプト実行用）
+- Cloudflareで管理しているDNSゾーン
 
 ## 導入
 
-```bash
-cd terraform
-terraform init
-AWS_PROFILE=<admin-profile> terraform apply
-```
+1. Cloudflare APIトークン（権限: Zone / DNS / Edit、対象ゾーンのみ）を発行し、Parameter Storeに登録します。
 
-S3バケット `spot-play-<account_id>`、RunnerのIAMロール、Launch Template、S3 Gateway Endpointが作られます。
+   ```bash
+   aws ssm put-parameter --type SecureString --name /ec2-dns-sync/cloudflare/api_token --value '<token>'
+   ```
+
+2. `.env.example` を `.env` にコピーし、`TF_VAR_cloudflare_zone_id` にゾーンIDを設定します。
+3. Terraformを適用します。
+
+   ```bash
+   set -a; source .env; set +a
+   cd terraform
+   terraform init
+   AWS_PROFILE=<admin-profile> terraform apply
+   ```
+
+S3バケット `spot-play-<account_id>`、RunnerのIAMロール、Launch Template、S3 Gateway Endpoint、ec2-dns-sync Lambdaなどが作られます。
 
 ## Slotの準備（Minecraft Java Editionの例）
 

@@ -10,6 +10,7 @@
 - 秘密情報をコード・tfvars・Terraform state・ログ・コミットに含めない。EC2にDiscord / Cloudflareのトークンを渡さない。
 - IAMは最小権限で書き、付けられるものにはタグ条件を付ける。
 - `.tf` に `profile` を書かない。Terraform stateはローカル（`terraform/terraform.tfstate`、gitignore済み）。
+- Terraformの実行前に `set -a; source .env; set +a` で非秘密の設定を読み込む。
 - AWS操作は `AWS_PROFILE=drsz-readonly` を基本とする。apply・リソース作成は `drsz-admin` で行ってよい（2026-10-24 人間が許可）。
 
 ## Runner
@@ -18,7 +19,12 @@
 - 停止は必ず `Runner.stop()` を通す。例外は、保存失敗後の最終期限（`max_hours` + 1h）での強制shutdownだけ。
 - daemon（`run`）は終了するとsystemdがゲームごと止めるため、監視ループから戻らない。
 - stateの書き込み（checkpointとfinal）は `state.lock` で排他する。判定ロジックは `Monitor` に置き、pytestで検証する。
-- 確認: `uv run pytest`、`uvx --python 3.9 --with pytest pytest -p no:cacheprovider`、`uv run ruff check .`
+- 確認: `uv run pytest`、`uvx --python 3.9 --with pytest pytest -p no:cacheprovider tests/test_runner.py tests/test_sp_probe.py`、`uv run ruff check .`
+
+## Lambda
+
+- Python 3.12。Lambdaランタイム標準のboto3以外の依存を持たせない（Terraformの `archive_file` でディレクトリをそのままzip化する）。
+- `ec2-dns-sync` はモジュール `terraform/modules/ec2-dns-sync` とコード `lambdas/ec2-dns-sync` で完結させる。
 
 ## 一時ファイル
 

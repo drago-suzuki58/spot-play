@@ -9,6 +9,7 @@ __pycache__/
 *.tfstate
 *.tfstate.*
 *.tfplan
+.build/
 
 # Slot作成時の生成物
 *.tar.zst
