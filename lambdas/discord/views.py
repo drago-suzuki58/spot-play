@@ -179,13 +179,31 @@ def slot_list(entries: list[dict], total: int) -> dict:
 # --- 操作の結果 ---
 
 
-def starting(slot: str, launched: dict, user: str) -> dict:
+def starting(slot: str, launched: dict, user: str, overridden: bool = False) -> dict:
     market = "Spot" if launched["market"] == "spot" else "オンデマンド"
     body = (
         f"{launched['instance_type']} · {market} · `{launched['instance_id']}`\n"
         f"{user} が起動しました。接続できるようになったら通知します。"
     )
+    if overridden:
+        body += "\n今回だけ指定したタイプで起動しています（slot.jsonは変更していません）。"
     return notice(BLUE, f"{slot} を起動しています", body)
+
+
+def instance_type_spec(info: dict) -> str:
+    """DescribeInstanceTypesの1件を「4 vCPU / 16 GiB」の形にする。"""
+    memory_gib = info["MemoryInfo"]["SizeInMiB"] / 1024
+    return f"{info['VCpuInfo']['DefaultVCpus']} vCPU / {memory_gib:g} GiB"
+
+
+def config_updated(slot: str, old: list[str], new: list[str], running: bool) -> dict:
+    body = (
+        f"**変更前**　{', '.join(f'`{t}`' for t in old)}\n"
+        f"**変更後**　{', '.join(f'`{t}`' for t in new)}"
+    )
+    if running:
+        body += "\n稼働中のインスタンスには影響しません。次回の起動から反映されます。"
+    return notice(GREEN, f"{slot} のインスタンスタイプを変更しました", body)
 
 
 def already_running(status: dict) -> dict:

@@ -19,7 +19,15 @@ import boto3
 import discord_api
 import ed25519
 import views
-from controller import AlreadyRunning, BackupError, Controller, LaunchError, SlotNotFound
+from controller import (
+    AlreadyRunning,
+    BackupError,
+    Controller,
+    InstanceTypeError,
+    LaunchError,
+    SlotNotFound,
+    UpdateConflict,
+)
 from slot_contract import SlotError
 
 APPLICATION_ID = os.environ["DISCORD_APPLICATION_ID"]
@@ -33,6 +41,8 @@ SIGNATURE_MAX_AGE_SECONDS = 300
 # Interaction types / callback types
 PING, APPLICATION_COMMAND, MESSAGE_COMPONENT, AUTOCOMPLETE = 1, 2, 3, 4
 PONG, CHANNEL_MESSAGE, DEFERRED_MESSAGE, DEFERRED_UPDATE, AUTOCOMPLETE_RESULT = 1, 4, 5, 6, 8
+# autocompleteの候補の名前と値の最大長
+CHOICE_MAX_LENGTH = 100
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -47,7 +57,11 @@ ctl = Controller(
     launch_template_id=os.environ["LAUNCH_TEMPLATE_ID"],
     vpc_id=os.environ["VPC_ID"],
     subnet_ids=os.environ["SUBNET_IDS"].split(","),
+    max_vcpus=int(os.environ["INSTANCE_TYPE_MAX_VCPUS"]),
+    max_memory_gib=float(os.environ["INSTANCE_TYPE_MAX_MEMORY_GIB"]),
 )
+# /spot config で指定できるインスタンスタイプの数（タイプ×AZ×購入方法を順に試すため）
+MAX_CONFIG_INSTANCE_TYPES = 8
 _secrets: dict[str, str] = {}
 
 
@@ -145,6 +159,40 @@ def _subcommand(interaction: dict) -> tuple[str, dict]:
 
 def autocomplete(interaction: dict) -> list[dict]:
     _, options = _subcommand(interaction)
+    focused = next((name for name, o in options.items() if o.get("focused")), "slot")
+    if focused in ("instance_type", "instance_types"):
+        return instance_type_choices(options, focused)
+    return slot_choices(options)
+
+
+def instance_type_choices(options: dict, focused: str) -> list[dict]:
+    """instance_types（カンマ区切り）は最後の要素を補う。"""
+    value = str(options[focused].get("value", "")).lower().replace(" ", "")
+    prefix, typed = "", value
+    if focused == "instance_types":
+        head, sep, typed = value.rpartition(",")
+        prefix = head + sep
+    slot = options.get("slot", {}).get("value")
+    try:
+        slot_types = ctl.load_slot(slot)["instance_types"] if slot else None
+        infos = ctl.suggest_instance_types(slot_types, typed)
+    except Exception:
+        # 候補が出せなくても手入力はできる
+        logger.exception("failed to suggest instance types")
+        return []
+    chosen = set(prefix.split(","))
+    choices = []
+    for info in infos:
+        value = prefix + info["InstanceType"]
+        if info["InstanceType"] in chosen or len(value) > CHOICE_MAX_LENGTH:
+            continue
+        name = f"{value} · {views.instance_type_spec(info)}"
+        # 長いときは末尾（今回補うタイプと仕様）を残す
+        choices.append({"name": name[-CHOICE_MAX_LENGTH:], "value": value})
+    return choices[:25]
+
+
+def slot_choices(options: dict) -> list[dict]:
     typed = str(options.get("slot", {}).get("value", "")).lower()
     slots = [s for s in ctl.list_slots() if typed in s][:25]
     try:
@@ -202,7 +250,10 @@ def run_command(name: str, options: dict, user: dict) -> dict:
     """コマンドを実行し、Discordに返すメッセージを作る。"""
     try:
         if name == "start":
-            return start(options["slot"], user, options.get("market"))
+            instance_type = (options.get("instance_type") or "").strip().lower() or None
+            return start(options["slot"], user, options.get("market"), instance_type)
+        if name == "config":
+            return configure(options["slot"], options["instance_types"])
         if name == "stop":
             if options.get("force"):
                 return confirm_force_stop(options["slot"])
@@ -230,6 +281,13 @@ def run_command(name: str, options: dict, user: dict) -> dict:
         return views.error("Slotの設定が正しくありません", f"`{e}`")
     except BackupError as e:
         return views.error("バックアップできませんでした", str(e))
+    except InstanceTypeError as e:
+        return views.error("このインスタンスタイプは使えません", str(e))
+    except UpdateConflict:
+        return views.error(
+            "slot.jsonを更新できませんでした",
+            "読み込んでから書き込むまでの間に別の更新がありました。もう一度実行してください。",
+        )
     return views.error("未対応のコマンドです", f"`{name}`")
 
 
@@ -247,8 +305,14 @@ def slot_entry(slot: str) -> dict:
     }
 
 
-def start(slot: str, user: dict, market: str | None = None) -> dict:
+def start(
+    slot: str, user: dict, market: str | None = None, instance_type: str | None = None
+) -> dict:
+    """instance_typeを指定した場合は、slot.jsonを変えずにその回だけそのタイプで起動する。"""
     config = ctl.load_slot(slot)
+    if instance_type:
+        # lockを作る前に確認し、使えないタイプで起動処理中の状態を作らない
+        ctl.check_requested_types(config["instance_types"], [instance_type])
     try:
         lock_version = ctl.acquire_lock(slot, user["name"], user["id"])
     except AlreadyRunning as e:
@@ -257,7 +321,7 @@ def start(slot: str, user: dict, market: str | None = None) -> dict:
         return views.launch_in_progress(slot)
     try:
         security_group_id = ctl.sync_security_group(slot, config["ports"])
-        launched = ctl.launch(slot, config, security_group_id, market)
+        launched = ctl.launch(slot, config, security_group_id, market, instance_type)
     except LaunchError as e:
         ctl.delete_lock_version(slot, lock_version)
         logger.error("launch failed: %s", e)
@@ -268,7 +332,24 @@ def start(slot: str, user: dict, market: str | None = None) -> dict:
         ctl.delete_lock_version(slot, lock_version)
         raise
     ctl.record_instance(slot, lock_version, launched["instance_id"])
-    return views.starting(slot, launched, user["name"])
+    return views.starting(slot, launched, user["name"], overridden=bool(instance_type))
+
+
+def parse_instance_types(value: str) -> list[str]:
+    """カンマ区切りの指定を、重複を除いて順に並べる。"""
+    types = [t.strip().lower() for t in value.split(",") if t.strip()]
+    types = list(dict.fromkeys(types))
+    if not types:
+        raise InstanceTypeError("インスタンスタイプを1つ以上指定してください。")
+    if len(types) > MAX_CONFIG_INSTANCE_TYPES:
+        raise InstanceTypeError(f"指定できるのは{MAX_CONFIG_INSTANCE_TYPES}個までです。")
+    return types
+
+
+def configure(slot: str, value: str) -> dict:
+    result = ctl.update_instance_types(slot, parse_instance_types(value))
+    running = ctl.running_instance(slot) is not None
+    return views.config_updated(slot, result["old"], result["new"], running)
 
 
 def stop(slot: str, user: dict) -> dict:

@@ -25,3 +25,14 @@ variable "discord_operator_role_id" {
 variable "discord_notify_channel_id" {
   type = string
 }
+
+# /spot start の instance_type と /spot config で指定できるインスタンスタイプの上限
+variable "instance_type_max_vcpus" {
+  type    = number
+  default = 8
+}
+
+variable "instance_type_max_memory_gib" {
+  type    = number
+  default = 64
+}

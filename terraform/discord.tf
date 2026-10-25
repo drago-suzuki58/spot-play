@@ -104,6 +104,19 @@ data "aws_iam_policy_document" "discord" {
     resources = ["${aws_s3_bucket.main.arn}/slots/*/lock"]
   }
 
+  # /spot config。読み込んだ版のETagを付けた上書きだけを許す
+  statement {
+    sid       = "UpdateSlotJson"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.main.arn}/slots/*/slot.json"]
+
+    condition {
+      test     = "Null"
+      variable = "s3:if-match"
+      values   = ["false"]
+    }
+  }
+
   statement {
     sid       = "ReadStateVersion"
     actions   = ["s3:GetObjectVersion"]
@@ -127,6 +140,7 @@ data "aws_iam_policy_document" "discord" {
     actions = [
       "ec2:DescribeInstances",
       "ec2:DescribeInstanceTypes",
+      "ec2:DescribeInstanceTypeOfferings",
       "ec2:DescribeSecurityGroups",
     ]
     resources = ["*"]
@@ -252,16 +266,18 @@ resource "aws_lambda_function" "discord" {
 
   environment {
     variables = {
-      DISCORD_APPLICATION_ID    = var.discord_application_id
-      DISCORD_GUILD_ID          = var.discord_guild_id
-      DISCORD_OPERATOR_ROLE_ID  = var.discord_operator_role_id
-      DISCORD_NOTIFY_CHANNEL_ID = var.discord_notify_channel_id
-      BOT_TOKEN_PARAMETER       = local.bot_token_param
-      PUBLIC_KEY_PARAMETER      = local.public_key_param
-      BUCKET                    = aws_s3_bucket.main.id
-      LAUNCH_TEMPLATE_ID        = aws_launch_template.runner.id
-      VPC_ID                    = data.aws_vpc.default.id
-      SUBNET_IDS                = join(",", sort(data.aws_subnets.default.ids))
+      DISCORD_APPLICATION_ID       = var.discord_application_id
+      DISCORD_GUILD_ID             = var.discord_guild_id
+      DISCORD_OPERATOR_ROLE_ID     = var.discord_operator_role_id
+      DISCORD_NOTIFY_CHANNEL_ID    = var.discord_notify_channel_id
+      BOT_TOKEN_PARAMETER          = local.bot_token_param
+      PUBLIC_KEY_PARAMETER         = local.public_key_param
+      BUCKET                       = aws_s3_bucket.main.id
+      LAUNCH_TEMPLATE_ID           = aws_launch_template.runner.id
+      VPC_ID                       = data.aws_vpc.default.id
+      SUBNET_IDS                   = join(",", sort(data.aws_subnets.default.ids))
+      INSTANCE_TYPE_MAX_VCPUS      = var.instance_type_max_vcpus
+      INSTANCE_TYPE_MAX_MEMORY_GIB = var.instance_type_max_memory_gib
     }
   }
 

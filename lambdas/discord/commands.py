@@ -33,6 +33,13 @@ COMMANDS = [
                             {"name": "オンデマンド", "value": "on-demand"},
                         ],
                     },
+                    {
+                        "type": 3,
+                        "name": "instance_type",
+                        "description": "今回だけ使うインスタンスタイプ（slot.jsonは変更しない）",
+                        "required": False,
+                        "autocomplete": True,
+                    },
                 ],
             },
             {
@@ -59,6 +66,21 @@ COMMANDS = [
                 "type": 1,
                 "name": "list",
                 "description": "Slotの一覧を表示する",
+            },
+            {
+                "type": 1,
+                "name": "config",
+                "description": "slot.jsonのinstance_typesを書き換える（次回の起動から反映）",
+                "options": [
+                    SLOT_OPTION,
+                    {
+                        "type": 3,
+                        "name": "instance_types",
+                        "description": "優先順のインスタンスタイプ（カンマ区切り）",
+                        "required": True,
+                        "autocomplete": True,
+                    },
+                ],
             },
             {
                 "type": 1,

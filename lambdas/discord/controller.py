@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -25,7 +26,21 @@ CAPACITY_ERRORS = {
 }
 AMI_PARAMETER = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-{arch}"
 NOT_FOUND = ("NoSuchKey", "404", "NotFound")
+CONFLICT = ("PreconditionFailed", "ConditionalRequestConflict")
 MAX_COPY_BYTES = 5 * 1024**3
+# 利用者が指定したインスタンスタイプでは使わせない（料金が桁違いになりやすい）
+ACCELERATOR_INFO = (
+    "GpuInfo",
+    "FpgaInfo",
+    "InferenceAcceleratorInfo",
+    "NeuronInfo",
+    "MediaAcceleratorInfo",
+)
+# autocompleteで受け付ける入力（DescribeInstanceTypesのワイルドカードを利用者に渡さない）
+INSTANCE_TYPE_INPUT = re.compile(r"[a-z0-9.-]*")
+# DescribeInstanceTypesに1回で渡せるタイプ数
+DESCRIBE_MAX_TYPES = 100
+SIZE_VCPUS = {"nano": 1, "micro": 1, "small": 1, "medium": 1, "large": 2, "xlarge": 4}
 
 
 class SlotNotFound(LookupError):
@@ -44,6 +59,48 @@ class LaunchError(RuntimeError):
 
 class BackupError(ValueError):
     """バックアップ要求を実行できない。"""
+
+
+class InstanceTypeError(ValueError):
+    """利用者が指定したインスタンスタイプを使えない。"""
+
+
+class UpdateConflict(RuntimeError):
+    """slot.jsonが読み込んでから書き込むまでの間に更新された。"""
+
+
+def estimated_vcpus(instance_type: str) -> int | None:
+    """サイズ名からvCPU数を見積もる（large=2, xlarge=4, Nxlarge=4N）。候補の事前の絞り込み用。"""
+    size = instance_type.partition(".")[2]
+    if size in SIZE_VCPUS:
+        return SIZE_VCPUS[size]
+    match = re.fullmatch(r"(\d+)xlarge", size)
+    return int(match.group(1)) * 4 if match else None
+
+
+def instance_type_order(instance_type: str) -> tuple[int, str, int]:
+    """新しい世代を先に、同じファミリーは小さいサイズから並べる。"""
+    family = instance_type.partition(".")[0]
+    generation = re.search(r"\d+", family)
+    return (
+        -int(generation.group()) if generation else 0,
+        family,
+        estimated_vcpus(instance_type) or 0,
+    )
+
+
+def check_instance_type_limits(info: dict, max_vcpus: int, max_memory_gib: float) -> None:
+    """DescribeInstanceTypesの1件を、上限とアクセラレータの有無で確認する。"""
+    name = info["InstanceType"]
+    if any(key in info for key in ACCELERATOR_INFO):
+        raise InstanceTypeError(f"`{name}` はGPUなどのアクセラレータ付きのため使えません。")
+    vcpus = info["VCpuInfo"]["DefaultVCpus"]
+    memory_gib = info["MemoryInfo"]["SizeInMiB"] / 1024
+    if vcpus > max_vcpus or memory_gib > max_memory_gib:
+        raise InstanceTypeError(
+            f"`{name}`（{vcpus} vCPU / {memory_gib:g} GiB）は上限"
+            f"（{max_vcpus} vCPU / {max_memory_gib:g} GiB）を超えています。"
+        )
 
 
 def lock_is_stale(lock: dict, instance_state: str | None, now: datetime) -> bool:
@@ -126,6 +183,8 @@ class Controller:
         launch_template_id: str,
         vpc_id: str,
         subnet_ids: list[str],
+        max_vcpus: int,
+        max_memory_gib: float,
     ) -> None:
         self.s3 = s3
         self.ec2 = ec2
@@ -134,6 +193,9 @@ class Controller:
         self.launch_template_id = launch_template_id
         self.vpc_id = vpc_id
         self.subnet_ids = subnet_ids
+        # 利用者が指定するインスタンスタイプの上限。slot.jsonに人間が書いたものには適用しない
+        self.max_vcpus = max_vcpus
+        self.max_memory_gib = max_memory_gib
 
     # --- Slot ---
 
@@ -153,6 +215,42 @@ class Controller:
                 raise SlotNotFound(slot) from e
             raise
         return load_slot_json(response["Body"].read().decode())
+
+    def update_instance_types(self, slot: str, instance_types: list[str]) -> dict:
+        """slot.jsonのinstance_typesだけを書き換える。他のフィールドには既定値を書き足さない。"""
+        validate_slot_name(slot)
+        key = f"slots/{slot}/slot.json"
+        try:
+            response = self.s3.get_object(Bucket=self.bucket, Key=key)
+        except ClientError as e:
+            if _error_code(e) in NOT_FOUND:
+                raise SlotNotFound(slot) from e
+            raise
+        text = response["Body"].read().decode()
+        current = load_slot_json(text)
+        self.check_requested_types(current["instance_types"], instance_types)
+
+        raw = json.loads(text)
+        raw["instance_types"] = instance_types
+        updated = json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+        load_slot_json(updated)
+        try:
+            result = self.s3.put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=updated.encode(),
+                ContentType="application/json",
+                IfMatch=response["ETag"],
+            )
+        except ClientError as e:
+            if _error_code(e) in CONFLICT:
+                raise UpdateConflict(slot) from e
+            raise
+        return {
+            "old": current["instance_types"],
+            "new": instance_types,
+            "version_id": result["VersionId"],
+        }
 
     # --- lock ---
     # lockの削除は必ずVersionIdを指定する。並行する処理が作った新しいlockを消さないため。
@@ -180,7 +278,7 @@ class Controller:
                 **extra,
             )
         except ClientError as e:
-            if create and _error_code(e) in ("PreconditionFailed", "ConditionalRequestConflict"):
+            if create and _error_code(e) in CONFLICT:
                 return None
             raise
         return response["VersionId"]
@@ -313,28 +411,110 @@ class Controller:
             )
         return group["GroupId"]
 
+    def _instance_type_infos(self, instance_types: list[str]) -> list[dict]:
+        return self.ec2.describe_instance_types(InstanceTypes=instance_types)["InstanceTypes"]
+
     def architecture(self, instance_types: list[str]) -> str:
         try:
-            response = self.ec2.describe_instance_types(InstanceTypes=instance_types)
+            infos = self._instance_type_infos(instance_types)
         except ClientError as e:
             if _error_code(e) == "InvalidInstanceType":
                 raise SlotError(str(e)) from e
             raise
-        supported = {
-            t["InstanceType"]: t["ProcessorInfo"]["SupportedArchitectures"]
-            for t in response["InstanceTypes"]
-        }
-        return common_architecture(supported)
+        return common_architecture(
+            {t["InstanceType"]: t["ProcessorInfo"]["SupportedArchitectures"] for t in infos}
+        )
+
+    def check_requested_types(self, slot_types: list[str], requested: list[str]) -> None:
+        """利用者が指定したタイプを、上限とSlot本来のアーキテクチャに照らして確認する。
+
+        baseにはアーキテクチャ依存のファイルが入りうるため、アーキテクチャは変えさせない。
+        """
+        try:
+            infos = self._instance_type_infos(requested)
+        except ClientError as e:
+            if _error_code(e) == "InvalidInstanceType":
+                raise InstanceTypeError(
+                    "存在しないインスタンスタイプが含まれています: "
+                    + ", ".join(f"`{t}`" for t in requested)
+                ) from e
+            raise
+        for info in infos:
+            check_instance_type_limits(info, self.max_vcpus, self.max_memory_gib)
+        slot_arch = self.architecture(slot_types)
+        supported = {t["InstanceType"]: t["ProcessorInfo"]["SupportedArchitectures"] for t in infos}
+        if not all(slot_arch in archs for archs in supported.values()):
+            raise InstanceTypeError(
+                f"このSlotは {slot_arch} です。同じアーキテクチャのタイプを指定してください。"
+            )
+
+    def suggest_instance_types(self, slot_types: list[str] | None, typed: str) -> list[dict]:
+        """autocomplete用。check_requested_typesを通るタイプのDescribeInstanceTypesの結果を返す。
+
+        未入力ならslot.jsonのタイプと同じファミリー、入力中なら前方一致で探す。
+        DescribeInstanceTypesのFiltersは全タイプをページごとに走査して遅いため、
+        名前はDescribeInstanceTypeOfferings（1回で最大1000件）で集め、詳細は1回で取る。
+        """
+        if not INSTANCE_TYPE_INPUT.fullmatch(typed):
+            return []
+        if typed:
+            patterns = [f"{typed}*"]
+        elif slot_types:
+            patterns = sorted({t.split(".")[0] + ".*" for t in slot_types})
+        else:
+            return []
+        pages = self.ec2.get_paginator("describe_instance_type_offerings").paginate(
+            Filters=[{"Name": "instance-type", "Values": patterns}],
+            PaginationConfig={"PageSize": 1000},
+        )
+        names = {o["InstanceType"] for page in pages for o in page["InstanceTypeOfferings"]}
+        # 詳細を取る前に、明らかに上限を超えるサイズとベアメタルを除く
+        names = [
+            n
+            for n in names
+            if "metal" not in n.partition(".")[2] and (estimated_vcpus(n) or 0) <= self.max_vcpus
+        ]
+        names = sorted(names, key=instance_type_order)[:DESCRIBE_MAX_TYPES]
+        if not names:
+            return []
+        arch = self.architecture(slot_types) if slot_types else None
+        allowed = []
+        for info in self._instance_type_infos(names):
+            if not info.get("CurrentGeneration"):
+                continue
+            if arch and arch not in info["ProcessorInfo"]["SupportedArchitectures"]:
+                continue
+            try:
+                check_instance_type_limits(info, self.max_vcpus, self.max_memory_gib)
+            except InstanceTypeError:
+                continue
+            allowed.append(info)
+        return sorted(
+            allowed,
+            key=lambda i: (
+                instance_type_order(i["InstanceType"])[:2],
+                i["VCpuInfo"]["DefaultVCpus"],
+                i["MemoryInfo"]["SizeInMiB"],
+            ),
+        )
 
     def launch(
-        self, slot: str, config: dict, security_group_id: str, requested_market: str | None = None
+        self,
+        slot: str,
+        config: dict,
+        security_group_id: str,
+        requested_market: str | None = None,
+        override_type: str | None = None,
     ) -> dict:
         """容量不足などの場合は次の候補を試す。起動したインスタンスの情報を返す。
 
         requested_market="on-demand" は最初からオンデマンドで起動する。利用者が明示的に選ぶ
         操作のため、allow_on_demand_fallback（Spotが取れないときの自動切り替え）には左右されない。
+        override_typeはslot.jsonのinstance_typesの代わりに使う（check_requested_typesで確認済みのもの）。
+        取れなくてもslot.jsonのタイプには戻らない。
         """
-        arch = self.architecture(config["instance_types"])
+        instance_types = [override_type] if override_type else config["instance_types"]
+        arch = self.architecture(instance_types)
         tags = [
             {"Key": "Name", "Value": f"spot-play-{slot}"},
             {"Key": "ManagedBy", "Value": MANAGED_BY},
@@ -344,7 +524,7 @@ class Controller:
         ]
         errors = []
         markets = launch_markets(requested_market, config["allow_on_demand_fallback"])
-        plan = launch_plan(config["instance_types"], self.subnet_ids, markets)
+        plan = launch_plan(instance_types, self.subnet_ids, markets)
         for market, instance_type, subnet_id in plan:
             params = {
                 "LaunchTemplate": {

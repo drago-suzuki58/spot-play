@@ -21,6 +21,8 @@ os.environ.update(
     LAUNCH_TEMPLATE_ID="lt-1",
     VPC_ID="vpc-1",
     SUBNET_IDS="subnet-a,subnet-c",
+    INSTANCE_TYPE_MAX_VCPUS="8",
+    INSTANCE_TYPE_MAX_MEMORY_GIB="64",
 )
 
 import app
@@ -204,6 +206,65 @@ def test_autocomplete_without_state_on_error(monkeypatch):
     ]
 
 
+def _type_info(name, vcpus, memory_gib):
+    return {
+        "InstanceType": name,
+        "VCpuInfo": {"DefaultVCpus": vcpus},
+        "MemoryInfo": {"SizeInMiB": memory_gib * 1024},
+    }
+
+
+def _instance_type_autocomplete(monkeypatch, sub, options, focused):
+    calls = []
+
+    def suggest(slot_types, typed):
+        calls.append((slot_types, typed))
+        return [_type_info("m8g.large", 2, 8), _type_info("m8g.xlarge", 4, 16)]
+
+    monkeypatch.setattr(
+        app.ctl, "load_slot", lambda slot: {"instance_types": ["m9g.large"], "dns": "x"}
+    )
+    monkeypatch.setattr(app.ctl, "suggest_instance_types", suggest)
+    interaction = _command(sub, options)
+    for option in interaction["data"]["options"][0]["options"]:
+        option["focused"] = option["name"] == focused
+    interaction["type"] = app.AUTOCOMPLETE
+    body = _body(app.handler(_http_event(interaction), CONTEXT))
+    return calls, body["data"]["choices"]
+
+
+def test_autocomplete_instance_type_with_spec(monkeypatch):
+    calls, choices = _instance_type_autocomplete(
+        monkeypatch, "start", {"slot": "mc", "instance_type": "M8G"}, "instance_type"
+    )
+    assert calls == [(["m9g.large"], "m8g")]
+    assert choices == [
+        {"name": "m8g.large · 2 vCPU / 8 GiB", "value": "m8g.large"},
+        {"name": "m8g.xlarge · 4 vCPU / 16 GiB", "value": "m8g.xlarge"},
+    ]
+
+
+def test_autocomplete_instance_types_completes_last_item(monkeypatch):
+    calls, choices = _instance_type_autocomplete(
+        monkeypatch, "config", {"slot": "mc", "instance_types": "m8g.large, m8"}, "instance_types"
+    )
+    assert calls == [(["m9g.large"], "m8")]
+    assert choices == [
+        {"name": "m8g.large,m8g.xlarge · 4 vCPU / 16 GiB", "value": "m8g.large,m8g.xlarge"}
+    ]
+
+
+def test_autocomplete_instance_type_on_error(monkeypatch):
+    def fail(slot):
+        raise ctl.SlotNotFound(slot)
+
+    monkeypatch.setattr(app.ctl, "load_slot", fail)
+    interaction = _command("start", {"slot": "missing", "instance_type": ""})
+    interaction["data"]["options"][0]["options"][1]["focused"] = True
+    interaction["type"] = app.AUTOCOMPLETE
+    assert _body(app.handler(_http_event(interaction), CONTEXT))["data"]["choices"] == []
+
+
 RUNNING = {
     "InstanceId": "i-1",
     "State": {"Name": "running"},
@@ -221,6 +282,9 @@ class FakeController:
         self.lock = lock
         self.locked_by = []
         self.launched_markets = []
+        self.launched_types = []
+        self.checked = []
+        self.updated = []
         self.deleted = []
         self.recorded = []
         self.stopped = []
@@ -231,7 +295,7 @@ class FakeController:
             raise ctl.SlotNotFound(slot)
         if slot == "broken":
             raise ctl.SlotError("dns is required")
-        return {"ports": [], "dns": f"{slot}.play.example.org"}
+        return {"instance_types": ["m9g.large"], "ports": [], "dns": f"{slot}.play.example.org"}
 
     def acquire_lock(self, slot, user, user_id=None):
         if self.already is not None:
@@ -245,8 +309,19 @@ class FakeController:
     def sync_security_group(self, slot, ports):
         return "sg-1"
 
-    def launch(self, slot, config, sg, market=None):
+    def check_requested_types(self, slot_types, requested):
+        self.checked.append(requested)
+        if "m8a.xlarge" in requested:
+            raise ctl.InstanceTypeError("このSlotは arm64 です。")
+
+    def update_instance_types(self, slot, types):
+        self.check_requested_types(["m9g.large"], types)
+        self.updated.append((slot, types))
+        return {"old": ["m9g.large"], "new": types, "version_id": "v3"}
+
+    def launch(self, slot, config, sg, market=None, instance_type=None):
         self.launched_markets.append(market)
+        self.launched_types.append(instance_type)
         if self.launch_error:
             raise ctl.LaunchError("spot/m9g.large/subnet-a: InsufficientInstanceCapacity")
         return {"instance_id": "i-1", "instance_type": "m9g.large", "market": "spot"}
@@ -299,6 +374,57 @@ def test_process_start_on_demand(monkeypatch, sent):
     monkeypatch.setattr(app, "ctl", fake)
     app.process_interaction(_command("start", {"slot": "mc", "market": "on-demand"}))
     assert fake.launched_markets == ["on-demand"]
+
+
+def test_process_start_with_instance_type(monkeypatch, sent):
+    fake = FakeController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("start", {"slot": "mc", "instance_type": " R8G.2xlarge "}))
+    assert fake.checked == [["r8g.2xlarge"]]
+    assert fake.launched_types == ["r8g.2xlarge"]
+    assert "今回だけ" in _text(sent[0][1])
+
+
+def test_process_start_rejected_instance_type_does_not_lock(monkeypatch, sent):
+    fake = FakeController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("start", {"slot": "mc", "instance_type": "m8a.xlarge"}))
+    assert fake.locked_by == []
+    assert fake.launched_types == []
+    assert "使えません" in _text(sent[0][1])
+
+
+def test_config_updates_instance_types(monkeypatch, sent):
+    fake = FakeController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(
+        _command("config", {"slot": "mc", "instance_types": "m8g.xlarge, M9G.large,m8g.xlarge"})
+    )
+    assert fake.updated == [("mc", ["m8g.xlarge", "m9g.large"])]
+    text = _text(sent[0][1])
+    assert "`m8g.xlarge`, `m9g.large`" in text
+    assert "次回の起動から反映" in text  # mcは稼働中
+
+
+@pytest.mark.parametrize("value", [" , ", ",".join(f"t{i}.large" for i in range(9))])
+def test_config_rejects_invalid_list(monkeypatch, sent, value):
+    fake = FakeController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("config", {"slot": "mc", "instance_types": value}))
+    assert fake.updated == []
+    assert "使えません" in _text(sent[0][1])
+
+
+def test_config_conflict(monkeypatch, sent):
+    fake = FakeController()
+
+    def conflict(slot, types):
+        raise ctl.UpdateConflict(slot)
+
+    fake.update_instance_types = conflict
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("config", {"slot": "mc", "instance_types": "m8g.xlarge"}))
+    assert "もう一度" in _text(sent[0][1])
 
 
 def test_process_start_already_running_shows_status(monkeypatch, sent):

@@ -120,13 +120,26 @@ MINECRAFT_EULA=true bash examples/minecraft-java/make-neoforge-base.sh base.tar.
 
 | コマンド | 動作 |
 | --- | --- |
-| `/spot start <slot> [market]` | 起動する。接続できるようになると、起動した人をメンションして通知チャンネルに［停止］［状態］ボタン付きで通知する。起動済みなら接続先と状態を返す。`market:オンデマンド` ならSpotを試さずオンデマンドで起動する |
+| `/spot start <slot> [market] [instance_type]` | 起動する。接続できるようになると、起動した人をメンションして通知チャンネルに［停止］［状態］ボタン付きで通知する。起動済みなら接続先と状態を返す。`market:オンデマンド` ならSpotを試さずオンデマンドで起動する。`instance_type` を指定すると、`slot.json` を変えずにその回だけそのタイプで起動する |
 | `/spot stop <slot> [force]` | 保存してから停止する。`force:true` なら確認ボタンを表示し、押すと保存せずに停止する |
 | `/spot status [slot]` | 状態（稼働中・停止中、接続先、最終保存）を表示する |
 | `/spot list` | Slotの一覧（状態、接続先、最終プレイ日時、stateのサイズ）を表示する。停止中のSlotには［起動］ボタンを付ける |
 | `/spot backup <slot> [name] [note]` | S3上の保存済みstateを名前付きでコピーする。稼働中でも実行可 |
+| `/spot config <slot> <instance_types>` | S3上の `slot.json` の `instance_types` をカンマ区切りの指定（8個まで、優先順）に書き換える。次回の起動から反映 |
 
 Slot名の入力候補には稼働中・停止中を併記します。`market:オンデマンド` は `slot.json` の `allow_on_demand_fallback` の設定によらず使えます（この設定はSpotが取れなかったときの自動切り替えだけを決めます）。
+
+### インスタンスタイプの指定
+
+`/spot start` の `instance_type` と `/spot config` で指定できるのは、次の条件を満たすタイプだけです。
+
+- vCPUとメモリが `.env` の上限以内（`TF_VAR_instance_type_max_vcpus` / `TF_VAR_instance_type_max_memory_gib`、既定 8 vCPU / 64 GiB）
+- GPU・FPGAなどのアクセラレータを持たない
+- Slotの現在のアーキテクチャ（arm64 / x86_64）と同じ。baseがアーキテクチャに依存しうるため、アーキテクチャを変えるときは人間がbaseと `slot.json` を作り直してください
+
+`instance_type` を指定した起動では、そのタイプだけを3つのAZで試します。取れなくても `slot.json` のタイプには切り替えません。
+
+`/spot config` は `instance_types` 以外のフィールドを変えずに、`slot.json` をインデント2のJSONとして書き戻します。手書きの書式は保持しません。S3上の `slot.json` が正となるため、手元のファイルからアップロードし直す前に `aws s3 cp s3://<bucket>/slots/<slot>/slot.json .` で取得し直してください。以前の版はS3 Versioningで7日間・5世代まで残ります。
 
 DMや他のサーバーからの操作は受け付けません。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
 
