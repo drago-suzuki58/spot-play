@@ -122,8 +122,10 @@ MINECRAFT_EULA=true bash examples/minecraft-java/make-neoforge-base.sh base.tar.
 | --- | --- |
 | `/spot start <slot> [market] [instance_type]` | 起動する。接続できるようになると、起動した人をメンションして通知チャンネルに［停止］［状態］ボタン付きで通知する。起動済みなら接続先と状態を返す。`market:オンデマンド` ならSpotを試さずオンデマンドで起動する。`instance_type` を指定すると、`slot.json` を変えずにその回だけそのタイプで起動する |
 | `/spot stop <slot> [force]` | 保存してから停止する。`force:true` なら確認ボタンを表示し、押すと保存せずに停止する |
-| `/spot status [slot]` | 状態（稼働中・停止中、接続先、最終保存）を表示する |
-| `/spot list` | Slotの一覧（状態、接続先、最終プレイ日時、stateのサイズ）を表示する。停止中のSlotには［起動］ボタンを付ける |
+| `/spot status [slot]` | 状態を表示する。稼働中ならタイプ・購入方法・AZ・接続先とIP・起動者・時間単価・ここまでの料金、停止中なら前回の稼働。あわせて最終保存と `slot.json` の設定（候補タイプ、ディスク、ポート、自動停止）を表示する。slotを省略すると先頭の5件 |
+| `/spot list` | Slotの一覧を表示する。稼働中ならタイプ・経過時間・ここまでの料金、停止中なら次に使うタイプと前回の稼働。接続先・最終保存・stateのサイズ・今月の料金も表示し、停止中のSlotには［起動］ボタンを付ける |
+| `/spot history <slot>` | 直近10回の稼働（日時、時間、タイプ、起動者、停止理由、料金）を表示する |
+| `/spot cost [month]` | 月（`YYYY-MM`、UTC。省略時は今月）のSlotごとの料金・回数・稼働時間と合計を表示する |
 | `/spot backup <slot> [name] [note]` | S3上の保存済みstateを名前付きでコピーする。稼働中でも実行可 |
 | `/spot config <slot> <instance_types>` | S3上の `slot.json` の `instance_types` をカンマ区切りの指定（8個まで、優先順）に書き換える。次回の起動から反映 |
 
@@ -140,6 +142,20 @@ Slot名の入力候補には稼働中・停止中を併記します。`market:�
 `instance_type` を指定した起動では、そのタイプだけを3つのAZで試します。取れなくても `slot.json` のタイプには切り替えません。
 
 `/spot config` は `instance_types` 以外のフィールドを変えずに、`slot.json` をインデント2のJSONとして書き戻します。手書きの書式は保持しません。S3上の `slot.json` が正となるため、手元のファイルからアップロードし直す前に `aws s3 cp s3://<bucket>/slots/<slot>/slot.json .` で取得し直してください。以前の版はS3 Versioningで7日間・5世代まで残ります。
+
+インスタンスタイプの入力候補には、vCPU・メモリと現在のSpot単価（AZの最安値）を表示します。
+
+### 稼働記録と料金
+
+`/spot start` で起動するたびに、discord Lambdaが `sessions/<slot>/<起動時刻UTC>-<instance_id>.json` に稼働記録を作り、Runnerイベントと終了イベントで更新します。記録は自動削除しません。終了時に料金を確定し、停止の通知に内訳を添えます。
+
+料金はUSDの概算です。
+
+- インスタンス: Spotは起動から終了までのSpot価格履歴（そのタイプとAZ）から、オンデマンドはPrice List APIの単価から計算します
+- EBS（gp3）とPublic IPv4: Price List APIの単価 × 稼働時間です
+- 稼働時間は起動（EC2のLaunchTime）から終了イベントまでです。S3と通信料は含みません
+- 月はAWSの請求と同じくUTCで区切り、月をまたぐ稼働は起動した月に数えます
+- 記録より前の稼働や、終了を記録できなかった稼働（Lambdaの障害など）は「料金不明」と表示し、合計に含めません
 
 DMや他のサーバーからの操作は受け付けません。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
 

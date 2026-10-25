@@ -3,7 +3,7 @@
 入口は3つ:
 - Function URL: Discord Interactions（署名検証・認可のあと、時間のかかる処理は自身を非同期invoke）
 - 自身からの非同期invoke: コマンド・ボタンの処理と応答
-- EventBridge: Runnerイベントの通知、EC2終了時のlock解放
+- EventBridge: Runnerイベントの通知、稼働記録の更新、EC2終了時のlock解放と料金の確定
 """
 
 from __future__ import annotations
@@ -12,12 +12,14 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
 import boto3
 import discord_api
 import ed25519
+import pricing
 import views
 from controller import (
     AlreadyRunning,
@@ -28,6 +30,8 @@ from controller import (
     SlotNotFound,
     UpdateConflict,
 )
+from pricing import Pricing
+from sessions import Sessions, parse_time
 from slot_contract import SlotError
 
 APPLICATION_ID = os.environ["DISCORD_APPLICATION_ID"]
@@ -48,10 +52,12 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 ssm = boto3.client("ssm")
+s3 = boto3.client("s3")
+ec2 = boto3.client("ec2")
 lambda_client = boto3.client("lambda")
 ctl = Controller(
-    s3=boto3.client("s3"),
-    ec2=boto3.client("ec2"),
+    s3=s3,
+    ec2=ec2,
     ssm=ssm,
     bucket=os.environ["BUCKET"],
     launch_template_id=os.environ["LAUNCH_TEMPLATE_ID"],
@@ -60,6 +66,16 @@ ctl = Controller(
     max_vcpus=int(os.environ["INSTANCE_TYPE_MAX_VCPUS"]),
     max_memory_gib=float(os.environ["INSTANCE_TYPE_MAX_MEMORY_GIB"]),
 )
+session_store = Sessions(s3, os.environ["BUCKET"])
+# Price List APIはus-east-1のエンドポイントを使う
+prices = Pricing(
+    ec2=ec2,
+    pricing=boto3.client("pricing", region_name="us-east-1"),
+    region=boto3.session.Session().region_name,
+)
+# 入力候補でSpot単価の取得を諦める経過時間（autocompleteは3秒以内に応答する）
+SUGGEST_PRICE_BUDGET_SECONDS = 1.5
+HISTORY_COUNT = 10
 # /spot config で指定できるインスタンスタイプの数（タイプ×AZ×購入方法を順に試すため）
 MAX_CONFIG_INSTANCE_TYPES = 8
 _secrets: dict[str, str] = {}
@@ -167,6 +183,7 @@ def autocomplete(interaction: dict) -> list[dict]:
 
 def instance_type_choices(options: dict, focused: str) -> list[dict]:
     """instance_types（カンマ区切り）は最後の要素を補う。"""
+    started = time.monotonic()
     value = str(options[focused].get("value", "")).lower().replace(" ", "")
     prefix, typed = "", value
     if focused == "instance_types":
@@ -181,15 +198,26 @@ def instance_type_choices(options: dict, focused: str) -> list[dict]:
         logger.exception("failed to suggest instance types")
         return []
     chosen = set(prefix.split(","))
+    infos = [
+        i
+        for i in infos
+        if i["InstanceType"] not in chosen and len(prefix + i["InstanceType"]) <= CHOICE_MAX_LENGTH
+    ][:25]
+    spot = {}
+    if infos and time.monotonic() - started < SUGGEST_PRICE_BUDGET_SECONDS:
+        try:
+            spot = prices.spot_prices_now([i["InstanceType"] for i in infos])
+        except Exception:
+            logger.exception("failed to get spot prices for autocomplete")
     choices = []
     for info in infos:
         value = prefix + info["InstanceType"]
-        if info["InstanceType"] in chosen or len(value) > CHOICE_MAX_LENGTH:
-            continue
         name = f"{value} · {views.instance_type_spec(info)}"
+        if info["InstanceType"] in spot:
+            name += f" · Spot {views.hourly_text(spot[info['InstanceType']])}"
         # 長いときは末尾（今回補うタイプと仕様）を残す
         choices.append({"name": name[-CHOICE_MAX_LENGTH:], "value": value})
-    return choices[:25]
+    return choices
 
 
 def slot_choices(options: dict) -> list[dict]:
@@ -265,11 +293,20 @@ def run_command(name: str, options: dict, user: dict) -> dict:
             slots = [slot] if slot else ctl.list_slots()
             if slot:
                 ctl.load_slot(slot)  # 存在確認
-            return views.status_message([ctl.status(s) for s in slots])
+            return views.status_message(
+                [slot_status(s) for s in slots[: views.STATUS_LIMIT]], len(slots)
+            )
         if name == "list":
             slots = ctl.list_slots()
             entries = [slot_entry(s) for s in slots[: views.LIST_LIMIT]]
             return views.slot_list(entries, len(slots))
+        if name == "history":
+            slot = options["slot"]
+            ctl.load_slot(slot)  # 存在確認
+            records = session_store.latest(slot, HISTORY_COUNT)
+            return views.history(slot, [(r, record_cost(r)) for r in records])
+        if name == "cost":
+            return cost_report(options.get("month"))
         if name == "backup":
             slot = options["slot"]
             backup_name = options.get("name") or datetime.now(JST).strftime("%Y%m%d-%H%M%S")
@@ -291,18 +328,102 @@ def run_command(name: str, options: dict, user: dict) -> dict:
     return views.error("未対応のコマンドです", f"`{name}`")
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _safe(label: str, fetch, default=None):
+    """表示用の補足情報。取れなくても他の項目は表示する。"""
+    try:
+        return fetch()
+    except Exception:
+        logger.exception("failed to get %s", label)
+        return default
+
+
+def _config(slot: str) -> dict | None:
+    try:
+        return ctl.load_slot(slot)
+    except (SlotNotFound, SlotError):
+        return None
+
+
+def record_cost(record: dict) -> float | None:
+    """稼働1回分の料金。稼働中ならここまでの概算。終了を記録できていないものは不明（None）。"""
+    if record.get("cost_usd"):
+        return record["cost_usd"]["total"]
+    if record.get("terminated_at"):
+        return None
+    if ctl.instance_state(record["instance_id"]) not in ("pending", "running"):
+        return None
+    cost = pricing.session_cost(
+        record.get("hourly_usd") or {}, None, parse_time(record["launched_at"]), _now()
+    )
+    return cost["total"] if cost else None
+
+
+def _current_or_last_session(slot: str, instance: dict | None) -> dict | None:
+    if instance:
+        return session_store.get(slot, instance["InstanceId"])
+    latest = session_store.latest(slot, 1)
+    return latest[0] if latest else None
+
+
+def slot_status(slot: str) -> dict:
+    """status表示用。稼働中なら今回の記録、停止中なら前回の記録を添える。"""
+    status = ctl.status(slot)
+    status["config"] = _config(slot)
+    status["session"] = _safe("session", lambda: _current_or_last_session(slot, status["instance"]))
+    if status["session"]:
+        status["session_cost"] = _safe("session cost", lambda: record_cost(status["session"]))
+    return status
+
+
 def slot_entry(slot: str) -> dict:
     """一覧の1行分。slot.jsonが壊れていても他の項目は表示する。"""
-    try:
-        dns = ctl.load_slot(slot)["dns"]
-    except (SlotNotFound, SlotError):
-        dns = None
+    config = _config(slot)
+    instance = ctl.running_instance(slot)
+    session = _safe("session", lambda: _current_or_last_session(slot, instance))
+    month = _now().strftime("%Y%m")
+    month_records = _safe(
+        "month sessions",
+        lambda: session_store.read_many(session_store.keys(f"sessions/{slot}/{month}")),
+        [],
+    )
+    costs = [_safe("session cost", lambda r=r: record_cost(r)) for r in month_records]
     return {
         "slot": slot,
-        "running": ctl.running_instance(slot) is not None,
-        "dns": dns,
+        "running": instance is not None,
+        "instance": instance,
+        "dns": config["dns"] if config else None,
+        "next_type": config["instance_types"][0] if config else None,
         "state": ctl.last_state(slot),
+        "session": session,
+        "session_cost": _safe("session cost", lambda: record_cost(session)) if session else None,
+        "month_usd": sum(c for c in costs if c is not None),
     }
+
+
+def cost_report(month: str | None) -> dict:
+    """月（UTC）ごとのSlot別の合計。稼働中の回はここまでの概算を含める。"""
+    if month:
+        if not re.fullmatch(r"\d{4}-\d{2}", month):
+            return views.error("月の指定が正しくありません", "`2026-10` の形で指定してください。")
+        key = month.replace("-", "")
+    else:
+        key = _now().strftime("%Y%m")
+    rows: dict[str, dict] = {}
+    for record in session_store.month(key):
+        row = rows.setdefault(record["slot"], {"usd": 0.0, "hours": 0.0, "count": 0, "unknown": 0})
+        cost = record_cost(record)
+        end = parse_time(record.get("terminated_at")) or _now()
+        row["count"] += 1
+        row["hours"] += pricing.hours_between(parse_time(record["launched_at"]), end)
+        if cost is None:
+            row["unknown"] += 1
+        else:
+            row["usd"] += cost
+    return views.cost_report(f"{key[:4]}-{key[4:]}", rows)
 
 
 def start(
@@ -317,7 +438,7 @@ def start(
         lock_version = ctl.acquire_lock(slot, user["name"], user["id"])
     except AlreadyRunning as e:
         if e.instance_id:
-            return views.already_running(ctl.status(slot))
+            return views.already_running(slot_status(slot))
         return views.launch_in_progress(slot)
     try:
         security_group_id = ctl.sync_security_group(slot, config["ports"])
@@ -332,7 +453,44 @@ def start(
         ctl.delete_lock_version(slot, lock_version)
         raise
     ctl.record_instance(slot, lock_version, launched["instance_id"])
+    record_session(slot, config, launched, user)
     return views.starting(slot, launched, user["name"], overridden=bool(instance_type))
+
+
+def record_session(slot: str, config: dict, launched: dict, user: dict) -> None:
+    """稼働の記録を作る。失敗しても起動は続ける（料金が出ないだけ）。"""
+    hourly = _safe(
+        "hourly prices",
+        lambda: prices.hourly(
+            launched["instance_type"],
+            launched["market"],
+            launched["availability_zone"],
+            config["disk_gb"],
+        ),
+        {},
+    )
+    record = {
+        "slot": slot,
+        "instance_id": launched["instance_id"],
+        "instance_type": launched["instance_type"],
+        "market": launched["market"],
+        "availability_zone": launched["availability_zone"],
+        "disk_gb": config["disk_gb"],
+        "requested_by": user["name"],
+        "requested_by_id": user["id"],
+        "launched_at": launched["launched_at"].isoformat(),
+        "hourly_usd": hourly,
+    }
+    _safe("session record", lambda: session_store.create(record))
+
+
+def update_session(slot: str, instance_id: str | None, **fields) -> dict | None:
+    if not instance_id:
+        return None
+    return _safe(
+        "session update",
+        lambda: session_store.update(slot, instance_id, lambda r: {**r, **fields}),
+    )
 
 
 def parse_instance_types(value: str) -> list[str]:
@@ -376,6 +534,7 @@ def force_stop(slot: str, instance_id: str, user: dict) -> dict:
     if instance is None or instance["InstanceId"] != instance_id:
         return views.force_stop_target_gone(slot)
     ctl.request_stop(instance_id, True)
+    update_session(slot, instance_id, forced=True)
     return views.stopping(slot, True, user["name"])
 
 
@@ -399,20 +558,30 @@ def requested_by_id(slot: str, instance_id: str | None) -> str | None:
     return current[0].get("requested_by_id")
 
 
+def _event_time(event: dict) -> datetime:
+    return parse_time(event["time"]) if event.get("time") else _now()
+
+
 def handle_runner_event(event: dict) -> None:
     detail = event["detail"]
     detail_type = event["detail-type"]
     slot = detail["slot"]
+    instance_id = detail.get("instance_id")
+    at = _event_time(event).isoformat()
 
     if detail_type == "RunnerReady":
+        update_session(slot, instance_id, ready_at=at)
         try:
             dns = ctl.load_slot(slot)["dns"]
         except (SlotNotFound, SlotError):
             dns = "?"
-        notify(views.ready(slot, dns, requested_by_id(slot, detail.get("instance_id"))))
+        notify(views.ready(slot, dns, requested_by_id(slot, instance_id)))
     elif detail_type == "RunnerStopping":
-        notify(views.runner_stopping(slot, detail.get("reason", "")))
+        reason = detail.get("reason", "")
+        update_session(slot, instance_id, stopping_at=at, stop_reason=reason)
+        notify(views.runner_stopping(slot, reason))
     elif detail_type == "StateSaved":
+        update_session(slot, instance_id, saved_at=at)
         notify(views.state_saved(slot))
     elif detail_type in views.WARNINGS:
         notify(views.warning(slot, detail_type, detail.get("message", "")))
@@ -430,4 +599,24 @@ def handle_ec2_event(event: dict) -> None:
         return
     slot = tags["Slot"]
     ctl.release_lock(slot, instance_id)
-    notify(views.terminated(slot))
+    record = _safe("session finish", lambda: finish_session(slot, instance_id, _event_time(event)))
+    notify(views.terminated(slot, record))
+
+
+def finish_session(slot: str, instance_id: str, terminated_at: datetime) -> dict | None:
+    """終了時刻と料金を記録する。Spotはその間の価格履歴を積分する。"""
+    record = session_store.get(slot, instance_id)
+    if record is None or record.get("terminated_at"):
+        return record
+    launched_at = parse_time(record["launched_at"])
+    instance_usd = _safe(
+        "spot price history", lambda: prices.instance_cost(record, launched_at, terminated_at)
+    )
+    cost = pricing.session_cost(
+        record.get("hourly_usd") or {}, instance_usd, launched_at, terminated_at
+    )
+    return session_store.update(
+        slot,
+        instance_id,
+        lambda r: {**r, "terminated_at": terminated_at.isoformat(), "cost_usd": cost},
+    )

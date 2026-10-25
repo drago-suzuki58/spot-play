@@ -75,6 +75,20 @@ resource "aws_s3_bucket_lifecycle_configuration" "main" {
       days_after_initiation = 1
     }
   }
+
+  # 稼働記録は消さない。更新で生じる古い版だけ消す
+  rule {
+    id     = "sessions-noncurrent"
+    status = "Enabled"
+
+    filter {
+      prefix = "sessions/"
+    }
+
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+  }
 }
 
 locals {

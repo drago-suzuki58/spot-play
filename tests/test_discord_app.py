@@ -2,7 +2,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -27,10 +27,65 @@ os.environ.update(
 
 import app
 import controller as ctl
+from slot_contract import load_slot_json
 
 PRIVATE = Ed25519PrivateKey.generate()
 PUBLIC_HEX = PRIVATE.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 CONTEXT = SimpleNamespace(invoked_function_arn="arn:aws:lambda:ap-northeast-1:1:function:x")
+
+
+class FakeSessions:
+    """稼働記録を (slot, instance_id) ごとにメモリに置く。"""
+
+    def __init__(self):
+        self.records = {}
+
+    def create(self, record):
+        self.records[(record["slot"], record["instance_id"])] = record
+
+    def get(self, slot, instance_id):
+        return self.records.get((slot, instance_id))
+
+    def _sorted(self, slot=None):
+        records = [r for (s, _), r in self.records.items() if slot in (None, s)]
+        return sorted(records, key=lambda r: r["launched_at"])
+
+    def latest(self, slot, count):
+        return list(reversed(self._sorted(slot)[-count:]))
+
+    def keys(self, prefix):
+        _, slot, month = prefix.split("/")
+        return [
+            r for r in self._sorted(slot) if r["launched_at"].replace("-", "").startswith(month)
+        ]
+
+    def read_many(self, keys):
+        return keys  # keysが返すのは記録そのもの
+
+    def month(self, month):
+        return [r for r in self._sorted() if r["launched_at"].replace("-", "").startswith(month)]
+
+    def update(self, slot, instance_id, change):
+        record = self.get(slot, instance_id)
+        if record is None:
+            return None
+        self.records[(slot, instance_id)] = change(dict(record))
+        return self.records[(slot, instance_id)]
+
+
+class FakePricing:
+    def __init__(self):
+        self.spot_now = {"m8g.large": 0.0412}
+        self.history_cost = 0.5
+
+    def hourly(self, instance_type, market, availability_zone, disk_gb):
+        return {"instance": 0.1, "ebs": 0.004, "ipv4": 0.005}
+
+    def instance_cost(self, record, start, end):
+        return self.history_cost if record["market"] == "spot" else None
+
+    def spot_prices_now(self, instance_types):
+        return {t: p for t, p in self.spot_now.items() if t in instance_types}
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +94,8 @@ def setup(monkeypatch):
         app, "_secrets", {app.PUBLIC_KEY_PARAMETER: PUBLIC_HEX, app.BOT_TOKEN_PARAMETER: "bot"}
     )
     monkeypatch.setattr(app, "OPERATOR_ROLE_ID", "")
+    monkeypatch.setattr(app, "session_store", FakeSessions())
+    monkeypatch.setattr(app, "prices", FakePricing())
 
 
 @pytest.fixture
@@ -238,9 +295,24 @@ def test_autocomplete_instance_type_with_spec(monkeypatch):
         monkeypatch, "start", {"slot": "mc", "instance_type": "M8G"}, "instance_type"
     )
     assert calls == [(["m9g.large"], "m8g")]
+    # Spot単価が取れたタイプにだけ単価を付ける
     assert choices == [
-        {"name": "m8g.large · 2 vCPU / 8 GiB", "value": "m8g.large"},
+        {"name": "m8g.large · 2 vCPU / 8 GiB · Spot $0.0412/h", "value": "m8g.large"},
         {"name": "m8g.xlarge · 4 vCPU / 16 GiB", "value": "m8g.xlarge"},
+    ]
+
+
+def test_autocomplete_instance_type_without_price_on_error(monkeypatch):
+    def fail(types):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(app.prices, "spot_prices_now", fail)
+    _, choices = _instance_type_autocomplete(
+        monkeypatch, "start", {"slot": "mc", "instance_type": ""}, "instance_type"
+    )
+    assert [c["name"] for c in choices] == [
+        "m8g.large · 2 vCPU / 8 GiB",
+        "m8g.xlarge · 4 vCPU / 16 GiB",
     ]
 
 
@@ -295,7 +367,15 @@ class FakeController:
             raise ctl.SlotNotFound(slot)
         if slot == "broken":
             raise ctl.SlotError("dns is required")
-        return {"instance_types": ["m9g.large"], "ports": [], "dns": f"{slot}.play.example.org"}
+        return load_slot_json(
+            json.dumps(
+                {
+                    "instance_types": ["m9g.large"],
+                    "dns": f"{slot}.play.example.org",
+                    "ports": [{"proto": "tcp", "from": 25565, "to": 25565}],
+                }
+            )
+        )
 
     def acquire_lock(self, slot, user, user_id=None):
         if self.already is not None:
@@ -324,7 +404,16 @@ class FakeController:
         self.launched_types.append(instance_type)
         if self.launch_error:
             raise ctl.LaunchError("spot/m9g.large/subnet-a: InsufficientInstanceCapacity")
-        return {"instance_id": "i-1", "instance_type": "m9g.large", "market": "spot"}
+        return {
+            "instance_id": "i-1",
+            "instance_type": "m9g.large",
+            "market": "spot",
+            "availability_zone": "ap-northeast-1a",
+            "launched_at": datetime.now(timezone.utc) - timedelta(hours=2),
+        }
+
+    def instance_state(self, instance_id):
+        return "running" if instance_id == "i-1" else None
 
     def status(self, slot):
         return {"slot": slot, "instance": self.running_instance(slot), "state": None}
@@ -509,7 +598,11 @@ def test_status_card():
         "LaunchTime": datetime(2026, 10, 24, tzinfo=timezone.utc),
         "Tags": [{"Key": "DnsName", "Value": "mc.play.example.org"}],
     }
-    state = {"saved_at": datetime(2026, 10, 23, tzinfo=timezone.utc), "kind": "final"}
+    state = {
+        "saved_at": datetime(2026, 10, 23, tzinfo=timezone.utc),
+        "kind": "final",
+        "size": 2048,
+    }
     running = app.views.status_message([{"slot": "mc", "instance": instance, "state": state}])
     text = _text(running)
     assert (
@@ -519,6 +612,197 @@ def test_status_card():
     stopped = app.views.status_message([{"slot": "mc", "instance": None, "state": None}])
     assert "停止中" in _text(stopped)
     assert _custom_ids(stopped) == ["start:mc", "status:mc"]
+
+
+def _session(**fields):
+    record = {
+        "slot": "mc",
+        "instance_id": "i-1",
+        "instance_type": "m9g.large",
+        "market": "spot",
+        "availability_zone": "ap-northeast-1a",
+        "disk_gb": 30,
+        "requested_by": "alice",
+        "requested_by_id": "u-1",
+        "launched_at": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+        "hourly_usd": {"instance": 0.1, "ebs": 0.004, "ipv4": 0.005},
+    }
+    return {**record, **fields}
+
+
+def test_start_records_session_with_hourly_prices(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    interaction = _command("start", {"slot": "mc"})
+    interaction["member"]["user"]["id"] = "u-1"
+    app.process_interaction(interaction)
+    record = app.session_store.get("mc", "i-1")
+    assert record["requested_by"] == "alice" and record["requested_by_id"] == "u-1"
+    assert record["availability_zone"] == "ap-northeast-1a"
+    assert record["disk_gb"] == 30
+    assert record["hourly_usd"] == {"instance": 0.1, "ebs": 0.004, "ipv4": 0.005}
+
+
+def test_start_succeeds_even_if_prices_fail(monkeypatch, sent):
+    def fail(*args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(app, "ctl", FakeController())
+    monkeypatch.setattr(app.prices, "hourly", fail)
+    app.process_interaction(_command("start", {"slot": "mc"}))
+    assert app.session_store.get("mc", "i-1")["hourly_usd"] == {}
+    assert "起動しています" in _text(sent[0][1])
+
+
+def test_runner_events_update_session(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    app.session_store.create(_session())
+    for detail_type, extra in [("RunnerReady", {}), ("RunnerStopping", {"reason": "idle"})]:
+        event = _runner_event(detail_type, instance_id="i-1", **extra)
+        event["time"] = "2026-10-25T05:00:00Z"
+        app.handler(event, CONTEXT)
+    app.handler(_runner_event("StateSaved", instance_id="i-1"), CONTEXT)
+    record = app.session_store.get("mc", "i-1")
+    assert record["ready_at"] == "2026-10-25T05:00:00+00:00"
+    assert record["stopping_at"] == "2026-10-25T05:00:00+00:00"
+    assert record["stop_reason"] == "idle"
+    assert record["saved_at"]
+
+
+def test_terminated_records_cost_and_notifies(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    launched = datetime(2026, 10, 25, 3, 0, tzinfo=timezone.utc)
+    app.session_store.create(_session(launched_at=launched.isoformat()))
+    event = {
+        "source": "aws.ec2",
+        "time": "2026-10-25T05:00:00Z",
+        "detail": {"instance-id": "i-1", "state": "terminated"},
+    }
+    app.handler(event, CONTEXT)
+    record = app.session_store.get("mc", "i-1")
+    assert record["terminated_at"] == "2026-10-25T05:00:00+00:00"
+    # Spotは価格履歴の積分（FakePricingは0.5）、EBSとIPv4は時間単価 × 2時間
+    assert record["cost_usd"] == pytest.approx(
+        {"instance": 0.5, "ebs": 0.008, "ipv4": 0.01, "total": 0.518}
+    )
+    text = _text(sent[-1])
+    assert "2時間0分" in text and "約 $0.52" in text and "インスタンス $0.50" in text
+
+    # 重複して届いた終了イベントでは料金を計算し直さない
+    app.prices.history_cost = 9.9
+    app.handler(event, CONTEXT)
+    assert app.session_store.get("mc", "i-1")["cost_usd"]["instance"] == 0.5
+
+
+def test_terminated_without_session_still_notifies(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    app.handler(
+        {"source": "aws.ec2", "detail": {"instance-id": "i-1", "state": "terminated"}}, CONTEXT
+    )
+    assert "停止しました" in _text(sent[0])
+
+
+def test_force_stop_is_recorded(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    app.session_store.create(_session())
+    app.process_interaction(_button("force-stop:mc:i-1"))
+    assert app.session_store.get("mc", "i-1")["forced"] is True
+
+
+def test_status_shows_session_and_config(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    app.session_store.create(_session())
+    app.process_interaction(_command("status", {"slot": "mc"}))
+    text = _text(sent[0][1])
+    assert "（alice）" in text
+    assert "$0.1090/h" in text  # 0.1 + 0.004 + 0.005
+    assert "ここまで約 $0.22" in text  # 2時間分
+    assert "tcp 25565" in text and "無人15分" in text and "ディスク 30GB" in text
+
+
+def test_status_of_stopped_slot_shows_last_session(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    cost = {"instance": 0.2, "ebs": 0.01, "ipv4": 0.01, "total": 0.22}
+    app.session_store.create(
+        _session(
+            slot="other",
+            instance_id="i-old",
+            terminated_at=datetime.now(timezone.utc).isoformat(),
+            stop_reason="idle",
+            cost_usd=cost,
+        )
+    )
+    app.process_interaction(_command("status", {"slot": "other"}))
+    text = _text(sent[0][1])
+    assert "停止中" in text and "前回" in text and "$0.22" in text and "無人状態" in text
+
+
+def test_history(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    old = datetime.now(timezone.utc) - timedelta(days=1)
+    app.session_store.create(
+        _session(
+            instance_id="i-old",
+            launched_at=old.isoformat(),
+            terminated_at=(old + timedelta(hours=1)).isoformat(),
+            forced=True,
+            cost_usd={"instance": 0.1, "ebs": 0, "ipv4": 0, "total": 0.1},
+        )
+    )
+    app.session_store.create(_session(instance_id="i-gone"))  # 終了を記録できなかった回
+    app.session_store.create(_session(launched_at=datetime.now(timezone.utc).isoformat()))
+    app.process_interaction(_command("history", {"slot": "mc"}))
+    lines = _text(sent[0][1]).split("\n")[1:]
+    assert len(lines) == 3
+    assert "稼働中" in lines[0]
+    assert "料金不明" in lines[1]
+    assert "1時間0分" in lines[2] and "$0.10" in lines[2] and "保存せずに停止" in lines[2]
+
+
+def test_cost_report(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    cost = {"instance": 1.0, "ebs": 0, "ipv4": 0, "total": 1.0}
+    launched = datetime(2026, 9, 30, 23, 0, tzinfo=timezone.utc)
+    app.session_store.create(
+        _session(
+            slot="valheim",
+            instance_id="i-9",
+            launched_at=launched.isoformat(),
+            terminated_at=(launched + timedelta(hours=3)).isoformat(),
+            cost_usd=cost,
+        )
+    )
+    app.process_interaction(_command("cost", {"month": "2026-09"}))
+    text = _text(sent[0][1])
+    assert "2026-09" in text and "**valheim**　$1.00 · 1回 · 3時間0分" in text
+    assert "**合計**　$1.00" in text
+
+    app.process_interaction(_command("cost", {"month": "9月"}))
+    assert "正しくありません" in _text(sent[1][1])
+
+
+def test_slot_list_shows_sessions_and_month_total(monkeypatch, sent):
+    fake = FakeController()
+    fake.list_slots = lambda: ["mc", "other"]
+    monkeypatch.setattr(app, "ctl", fake)
+    now = datetime.now(timezone.utc)
+    app.session_store.create(_session())  # mcは稼働中（2時間・$0.109/h）
+    app.session_store.create(
+        _session(
+            slot="other",
+            instance_id="i-old",
+            launched_at=(now - timedelta(minutes=50)).isoformat(),
+            terminated_at=(now - timedelta(minutes=5)).isoformat(),
+            cost_usd={"instance": 0.3, "ebs": 0, "ipv4": 0, "total": 0.3},
+        )
+    )
+    app.process_interaction(_command("list"))
+    lines = _text(sent[0][1]).split("\n")
+    mc = next(i for i, line in enumerate(lines) if line.startswith("**mc**"))
+    other = next(i for i, line in enumerate(lines) if line.startswith("**other**"))
+    assert lines[mc] == "**mc**　稼働中 · m9g.large Spot · 2時間0分 · ここまで約 $0.22"
+    assert "今月 $0.22" in lines[mc + 1]
+    assert lines[other] == "**other**　停止中 · 次回 m9g.large"
+    assert "前回 45分 $0.30" in lines[other + 1] and "今月 $0.30" in lines[other + 1]
 
 
 def test_slot_list(monkeypatch, sent):

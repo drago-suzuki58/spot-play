@@ -69,6 +69,25 @@ COMMANDS = [
             },
             {
                 "type": 1,
+                "name": "history",
+                "description": "直近の稼働記録（時間・タイプ・起動者・停止理由・料金）を表示する",
+                "options": [SLOT_OPTION],
+            },
+            {
+                "type": 1,
+                "name": "cost",
+                "description": "月ごとのSlot別の料金（概算）を表示する",
+                "options": [
+                    {
+                        "type": 3,
+                        "name": "month",
+                        "description": "YYYY-MM（UTC。省略時は今月）",
+                        "required": False,
+                    }
+                ],
+            },
+            {
+                "type": 1,
                 "name": "config",
                 "description": "slot.jsonのinstance_typesを書き換える（次回の起動から反映）",
                 "options": [

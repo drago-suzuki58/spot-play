@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 IS_COMPONENTS_V2 = 1 << 15
 EPHEMERAL = 1 << 6
 
@@ -87,24 +89,129 @@ def _market(instance: dict) -> str:
     return "Spot" if instance.get("InstanceLifecycle") == "spot" else "オンデマンド"
 
 
+MARKETS = {"spot": "Spot", "on-demand": "オンデマンド"}
+
+
+def usd(value: float) -> str:
+    if 0 < value < 0.01:
+        return "<$0.01"
+    return f"${value:,.2f}"
+
+
+def hourly_text(value: float) -> str:
+    return f"${value:.4f}/h"
+
+
+def duration_text(hours: float) -> str:
+    minutes = int(hours * 60)
+    if minutes < 60:
+        return f"{minutes}分"
+    return f"{minutes // 60}時間{minutes % 60}分"
+
+
+def _when(value: str) -> int:
+    return int(datetime.fromisoformat(value).timestamp())
+
+
+def session_hours(record: dict) -> float:
+    start = datetime.fromisoformat(record["launched_at"])
+    end_text = record.get("terminated_at")
+    end = datetime.fromisoformat(end_text) if end_text else datetime.now(timezone.utc)
+    return max((end - start).total_seconds(), 0) / 3600
+
+
+def _hourly_total(record: dict) -> float | None:
+    hourly = record.get("hourly_usd") or {}
+    if hourly.get("instance") is None:
+        return None
+    return sum(v for v in hourly.values() if v is not None)
+
+
+def _cost_text(cost: float | None) -> str:
+    return "料金不明" if cost is None else usd(cost)
+
+
+def _stop_reason(record: dict) -> str:
+    if record.get("forced"):
+        return "保存せずに停止"
+    reason = record.get("stop_reason")
+    return REASONS.get(reason, reason) if reason else "停止理由不明"
+
+
+def _session_summary(record: dict, cost: float | None) -> str:
+    """「<t:…> · 2時間13分 · m9g.xlarge Spot · $0.23」"""
+    market = MARKETS.get(record.get("market"), "")
+    return " · ".join(
+        [
+            f"<t:{_when(record['launched_at'])}:f>",
+            duration_text(session_hours(record)),
+            f"{record['instance_type']} {market}".strip(),
+            _cost_text(cost),
+        ]
+    )
+
+
+def _ports_text(ports: list[dict]) -> str:
+    if not ports:
+        return "なし"
+    return ", ".join(
+        f"{p['proto']} {p['from']}" + (f"-{p['to']}" if p["to"] != p["from"] else "") for p in ports
+    )
+
+
+def _config_lines(config: dict | None) -> list[str]:
+    if config is None:
+        return ["**設定**　slot.jsonを読めません"]
+    lifecycle = config["lifecycle"]
+    fallback = (
+        "Spotが取れなければオンデマンド" if config["allow_on_demand_fallback"] else "Spotのみ"
+    )
+    return [
+        "**設定**　"
+        + ", ".join(f"`{t}`" for t in config["instance_types"])
+        + f" · {fallback} · ディスク {config['disk_gb']}GB",
+        f"**ポート**　{_ports_text(config['ports'])}",
+        (
+            f"**自動停止**　無人{lifecycle['idle_minutes']:g}分"
+            f" · 最大{lifecycle['max_hours']:g}時間"
+            f" · checkpoint {lifecycle['checkpoint_minutes']:g}分ごと"
+        ),
+    ]
+
+
 def status_card(status: dict) -> dict:
+    """statusは slot, instance, state に加え、任意で config, session, session_cost。"""
     slot = status["slot"]
     instance = status["instance"]
+    session = status.get("session")
+    cost = status.get("session_cost")
     lines = []
     if instance:
         state = instance["State"]["Name"]
         launched = int(instance["LaunchTime"].timestamp())
+        az = instance.get("Placement", {}).get("AvailabilityZone")
         lines.append(
             f"**状態**　{STATES.get(state, state)} · {instance['InstanceType']} · {_market(instance)}"
+            + (f" · {az}" if az else "")
         )
-        lines.append(f"**接続先**　`{_tags(instance).get('DnsName', '?')}`")
-        lines.append(f"**起動**　<t:{launched}:R>")
+        address = instance.get("PublicIpAddress")
+        lines.append(
+            f"**接続先**　`{_tags(instance).get('DnsName', '?')}`"
+            + (f"（{address}）" if address else "")
+        )
+        started_by = f"（{session['requested_by']}）" if session else ""
+        lines.append(f"**起動**　<t:{launched}:R>{started_by}")
+        hourly = _hourly_total(session) if session else None
+        if hourly is not None:
+            lines.append(f"**料金**　{hourly_text(hourly)} · ここまで約 {_cost_text(cost)}")
         color = GREEN if state == "running" else BLUE
         actions = row(
             button("停止", f"stop:{slot}", DANGER), button("状態を更新", f"status:{slot}")
         )
     else:
         lines.append("**状態**　停止中")
+        if session:
+            lines.append(f"**前回**　{_session_summary(session, cost)} · {_stop_reason(session)}")
         color = GRAY
         actions = row(
             button("起動", f"start:{slot}", SUCCESS), button("状態を更新", f"status:{slot}")
@@ -113,17 +220,26 @@ def status_card(status: dict) -> dict:
     if state:
         saved = int(state["saved_at"].timestamp())
         kind = KINDS.get(state.get("kind", ""), state.get("kind", "不明"))
-        lines.append(f"**最終保存**　<t:{saved}:f>（{kind}）")
+        lines.append(f"**最終保存**　<t:{saved}:f>（{kind}） · {size_text(state['size'])}")
     else:
         lines.append("**最終保存**　なし")
+    if "config" in status:
+        lines += _config_lines(status["config"])
     return card(color, slot, "\n".join(lines), separator(), actions)
 
 
-def status_message(statuses: list[dict]) -> dict:
+# 1メッセージの文字数（合計4000）に収まるよう、まとめて表示する件数を絞る
+STATUS_LIMIT = 5
+
+
+def status_message(statuses: list[dict], total: int | None = None) -> dict:
     if not statuses:
         return notice(GRAY, "Slotがありません")
-    # 1メッセージに含められるコンポーネント数に収める
-    return message(*[status_card(s) for s in statuses[:8]])
+    rest = (total or len(statuses)) - len(statuses)
+    footer = (
+        [text(f"ほか{rest}件は `/spot status <slot>` で確認してください。")] if rest > 0 else []
+    )
+    return message(*[status_card(s) for s in statuses], *footer)
 
 
 def size_text(size: int) -> str:
@@ -144,19 +260,36 @@ LIST_LIMIT = 12
 def slot_list(entries: list[dict], total: int) -> dict:
     """先頭LIST_LIMIT件のSlotの一覧。
 
-    entryは slot, running, dns（不明ならNone）, state（last_stateの結果）。
+    entryは slot, running, dns（不明ならNone）, state（last_stateの結果）に加え、任意で
+    instance, next_type, session（今回または前回の記録）, session_cost, month_usd。
     """
     if not entries:
         return notice(GRAY, "Slotがありません")
     sections = []
     for entry in entries[:LIST_LIMIT]:
         slot, running, state = entry["slot"], entry["running"], entry["state"]
+        instance, session = entry.get("instance"), entry.get("session")
+        head = ["稼働中" if running else "停止中"]
+        if instance:
+            head.append(f"{instance['InstanceType']} {_market(instance)}")
+            if session:
+                head.append(duration_text(session_hours(session)))
+                head.append(f"ここまで約 {_cost_text(entry.get('session_cost'))}")
+        elif entry.get("next_type"):
+            head.append(f"次回 {entry['next_type']}")
         details = [f"`{entry['dns']}`" if entry["dns"] else "接続先不明（slot.jsonを確認）"]
         if state:
-            details.append(f"最終プレイ <t:{int(state['saved_at'].timestamp())}:R>")
+            details.append(f"最終保存 <t:{int(state['saved_at'].timestamp())}:R>")
             details.append(size_text(state["size"]))
         else:
             details.append("保存なし")
+        if session and not instance:
+            details.append(
+                f"前回 {duration_text(session_hours(session))} "
+                f"{_cost_text(entry.get('session_cost'))}"
+            )
+        if "month_usd" in entry:
+            details.append(f"今月 {usd(entry['month_usd'])}")
         accessory = (
             button("状態", f"status:{slot}")
             if running
@@ -165,9 +298,7 @@ def slot_list(entries: list[dict], total: int) -> dict:
         sections.append(
             {
                 "type": 9,
-                "components": [
-                    text(f"**{slot}**　{'稼働中' if running else '停止中'}\n" + " · ".join(details))
-                ],
+                "components": [text(f"**{slot}**　{' · '.join(head)}\n{' · '.join(details)}")],
                 "accessory": accessory,
             }
         )
@@ -287,8 +418,57 @@ def state_saved(slot: str) -> dict:
     return notice(GRAY, f"{slot} を保存しました")
 
 
-def terminated(slot: str) -> dict:
-    return notice(GRAY, f"{slot} は停止しました")
+def cost_breakdown(cost: dict) -> str:
+    return (
+        f"約 {usd(cost['total'])}（インスタンス {usd(cost['instance'])}"
+        f" / EBS {usd(cost['ebs'])} / IPv4 {usd(cost['ipv4'])}）"
+    )
+
+
+def terminated(slot: str, record: dict | None = None) -> dict:
+    if not record:
+        return notice(GRAY, f"{slot} は停止しました")
+    market = MARKETS.get(record.get("market"), "")
+    body = f"**稼働**　{duration_text(session_hours(record))} · {record['instance_type']} {market}"
+    if record.get("cost_usd"):
+        body += f"\n**料金**　{cost_breakdown(record['cost_usd'])}"
+    return notice(GRAY, f"{slot} は停止しました", body)
+
+
+# --- 記録と料金 ---
+
+COST_NOTE = (
+    "EC2・EBS・Public IPv4の概算です。S3と通信料は含みません。"
+    "月はUTCで区切り、月をまたぐ稼働は起動した月に数えます。"
+)
+
+
+def history(slot: str, rows: list[tuple[dict, float | None]]) -> dict:
+    """(記録, 料金) を新しい順に並べる。"""
+    if not rows:
+        return notice(GRAY, f"{slot} の稼働記録はありません")
+    lines = []
+    for record, cost in rows:
+        status = _stop_reason(record) if record.get("terminated_at") else "稼働中"
+        lines.append(
+            f"{_session_summary(record, cost)} · {record.get('requested_by', '?')} · {status}"
+        )
+    return notice(BLUE, f"{slot} の稼働記録（直近{len(rows)}件）", "\n".join(lines))
+
+
+def cost_report(month: str, rows: dict[str, dict]) -> dict:
+    """rowsはSlotごとの usd, hours, count, unknown（料金不明の回数）。"""
+    if not rows:
+        return notice(GRAY, f"{month} の稼働はありません", COST_NOTE)
+    lines = []
+    for slot, row in sorted(rows.items(), key=lambda item: -item[1]["usd"]):
+        line = f"**{slot}**　{usd(row['usd'])} · {row['count']}回 · {duration_text(row['hours'])}"
+        if row["unknown"]:
+            line += f" · 料金不明 {row['unknown']}回"
+        lines.append(line)
+    total = sum(row["usd"] for row in rows.values())
+    lines.append(f"**合計**　{usd(total)}")
+    return notice(BLUE, f"{month} の料金", "\n".join(lines) + f"\n-# {COST_NOTE}")
 
 
 def warning(slot: str, detail_type: str, detail: str) -> dict:

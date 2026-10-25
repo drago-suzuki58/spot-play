@@ -572,6 +572,8 @@ class Controller:
                 "instance_id": instance["InstanceId"],
                 "instance_type": instance_type,
                 "market": market,
+                "availability_zone": instance["Placement"]["AvailabilityZone"],
+                "launched_at": instance["LaunchTime"],
             }
         raise LaunchError("; ".join(errors))
 

@@ -118,6 +118,19 @@ data "aws_iam_policy_document" "discord" {
   }
 
   statement {
+    sid       = "Sessions"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${aws_s3_bucket.main.arn}/sessions/*"]
+  }
+
+  # 料金の概算
+  statement {
+    sid       = "Prices"
+    actions   = ["ec2:DescribeSpotPriceHistory", "pricing:GetProducts"]
+    resources = ["*"]
+  }
+
+  statement {
     sid       = "ReadStateVersion"
     actions   = ["s3:GetObjectVersion"]
     resources = ["${aws_s3_bucket.main.arn}/slots/*/state.tar.zst"]

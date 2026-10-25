@@ -91,7 +91,12 @@ class FakeEC2:
         self.launched.append(params)
         if key in self.failures:
             raise _client_error("InsufficientInstanceCapacity")
-        return {"Instances": [{"InstanceId": f"i-{len(self.launched)}"}]}
+        instance = {
+            "InstanceId": f"i-{len(self.launched)}",
+            "Placement": {"AvailabilityZone": params["SubnetId"].replace("subnet", "az")},
+            "LaunchTime": NOW,
+        }
+        return {"Instances": [instance]}
 
 
 def _controller(s3=None, ec2=None):
