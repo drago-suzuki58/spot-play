@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from botocore.exceptions import ClientError
 from slot_contract import SlotError, load_slot_json, validate_slot_name
@@ -28,6 +29,9 @@ AMI_PARAMETER = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-
 NOT_FOUND = ("NoSuchKey", "404", "NotFound")
 CONFLICT = ("PreconditionFailed", "ConditionalRequestConflict")
 MAX_COPY_BYTES = 5 * 1024**3
+# 復元・バックアップで引き継ぐstateのメタデータ（RunnerがPUT時に付けるもの）
+STATE_METADATA = ("kind", "clean", "reason", "instance-id")
+HEAD_WORKERS = 8
 # 利用者が指定したインスタンスタイプでは使わせない（料金が桁違いになりやすい）
 ACCELERATOR_INFO = (
     "GpuInfo",
@@ -48,9 +52,11 @@ class SlotNotFound(LookupError):
 
 
 class AlreadyRunning(RuntimeError):
-    def __init__(self, instance_id: str | None) -> None:
+    def __init__(self, instance_id: str | None, purpose: str | None = None) -> None:
         super().__init__(instance_id)
         self.instance_id = instance_id
+        # lockを作った目的。"restore" なら復元中
+        self.purpose = purpose
 
 
 class LaunchError(RuntimeError):
@@ -59,6 +65,10 @@ class LaunchError(RuntimeError):
 
 class BackupError(ValueError):
     """バックアップ要求を実行できない。"""
+
+
+class RestoreError(ValueError):
+    """復元要求を実行できない。"""
 
 
 class InstanceTypeError(ValueError):
@@ -286,14 +296,21 @@ class Controller:
     def delete_lock_version(self, slot: str, version_id: str) -> None:
         self.s3.delete_object(Bucket=self.bucket, Key=self._lock_key(slot), VersionId=version_id)
 
-    def acquire_lock(self, slot: str, requested_by: str, requested_by_id: str | None = None) -> str:
-        """lockを作成してVersionIdを返す。起動中・起動処理中ならAlreadyRunning。"""
+    def acquire_lock(
+        self,
+        slot: str,
+        requested_by: str,
+        requested_by_id: str | None = None,
+        purpose: str = "start",
+    ) -> str:
+        """lockを作成してVersionIdを返す。起動中・起動処理中・復元中ならAlreadyRunning。"""
         for _ in range(LOCK_ATTEMPTS):
             lock = {
                 "instance_id": None,
                 "created_at": _now().isoformat(),
                 "requested_by": requested_by,
                 "requested_by_id": requested_by_id,
+                "purpose": purpose,
             }
             version_id = self._put_lock(slot, lock, create=True)
             if version_id:
@@ -308,7 +325,7 @@ class Controller:
                 else None
             )
             if not lock_is_stale(existing, state, _now()):
-                raise AlreadyRunning(existing.get("instance_id"))
+                raise AlreadyRunning(existing.get("instance_id"), existing.get("purpose"))
             self.delete_lock_version(slot, existing_version)
         raise RuntimeError(f"could not acquire lock for {slot}")
 
@@ -610,44 +627,52 @@ class Controller:
             "state": self.last_state(slot),
         }
 
-    def backup(self, slot: str, name: str, note: str | None = None) -> dict:
-        """保存済みstateを backups/ にコピーする。noteは元のメタデータに加えて残す。"""
-        self.load_slot(slot)
-        # パスを組み立てる前に検証する。Slotと同じ文字集合を使う。
+    # --- バックアップと復元 ---
+    # コピー元は必ずVersionIdを固定する。HEADとコピーの間にcheckpointが更新されても、
+    # 表示・確認した版をコピーするため。
+
+    def _state_key(self, slot: str) -> str:
+        return f"slots/{slot}/state.tar.zst"
+
+    def _backup_key(self, slot: str, name: str) -> str:
+        return f"backups/{slot}/{name}/state.tar.zst"
+
+    def _head(self, key: str, version_id: str | None = None) -> dict | None:
+        extra = {"VersionId": version_id} if version_id else {}
         try:
-            validate_slot_name(name)
-        except SlotError as e:
-            raise BackupError("名前は小文字の英数字とハイフンで指定してください。") from e
-        key = f"slots/{slot}/state.tar.zst"
-        try:
-            head = self.s3.head_object(Bucket=self.bucket, Key=key)
+            return self.s3.head_object(Bucket=self.bucket, Key=key, **extra)
         except ClientError as e:
             if _error_code(e) in NOT_FOUND:
-                raise BackupError("保存されたstateがありません。") from e
+                return None
             raise
+
+    def _copy_state_to_backup(self, slot: str, name: str, head: dict, note: str | None) -> dict:
+        """HEADしたstateの版をバックアップにコピーする。元の保存時刻と版もメタデータに残す。"""
         if head["ContentLength"] > MAX_COPY_BYTES:
             raise BackupError("5GiBを超えるstateはこのコマンドでコピーできません。")
-        destination = f"backups/{slot}/{name}/state.tar.zst"
-        metadata = head.get("Metadata", {})
+        metadata = {
+            **{k: v for k, v in head.get("Metadata", {}).items() if k in STATE_METADATA},
+            "source-saved-at": head["LastModified"].isoformat(),
+            "source-version-id": head["VersionId"],
+        }
         if note:
             # ユーザーメタデータはASCIIしか確実に扱えないため、パーセントエンコードして保存する
-            metadata = {**metadata, "note": quote(note, safe="")}
-            directive = {
-                "MetadataDirective": "REPLACE",
-                "Metadata": metadata,
-                "ContentType": head.get("ContentType", "binary/octet-stream"),
-            }
-        else:
-            directive = {"MetadataDirective": "COPY"}
+            metadata["note"] = quote(note, safe="")
+        destination = self._backup_key(slot, name)
         try:
             result = self.s3.copy_object(
                 Bucket=self.bucket,
                 Key=destination,
-                # HEADとコピーの間にcheckpointが更新されても、表示した版をコピーする。
-                CopySource={"Bucket": self.bucket, "Key": key, "VersionId": head["VersionId"]},
+                CopySource={
+                    "Bucket": self.bucket,
+                    "Key": self._state_key(slot),
+                    "VersionId": head["VersionId"],
+                },
                 IfNoneMatch="*",
+                MetadataDirective="REPLACE",
+                Metadata=metadata,
+                ContentType=head.get("ContentType", "binary/octet-stream"),
                 TaggingDirective="REPLACE",
-                **directive,
             )
         except ClientError as e:
             if _error_code(e) == "PreconditionFailed":
@@ -658,9 +683,170 @@ class Controller:
                 raise BackupError("別のコピーと競合しました。もう一度実行してください。") from e
             raise
         return {
+            "name": name,
             "key": destination,
             "version_id": result["VersionId"],
             "saved_at": head["LastModified"],
             **head.get("Metadata", {}),
             **({"note": note} if note else {}),
         }
+
+    def backup(self, slot: str, name: str, note: str | None = None) -> dict:
+        """保存済みstateを backups/ にコピーする。noteは元のメタデータに加えて残す。"""
+        self.load_slot(slot)
+        # パスを組み立てる前に検証する。Slotと同じ文字集合を使う。
+        try:
+            validate_slot_name(name)
+        except SlotError as e:
+            raise BackupError("名前は小文字の英数字とハイフンで指定してください。") from e
+        head = self._head(self._state_key(slot))
+        if head is None:
+            raise BackupError("保存されたstateがありません。")
+        return self._copy_state_to_backup(slot, name, head, note)
+
+    def list_backups(self, slot: str, details: bool = True) -> list[dict]:
+        """名前付きバックアップを新しい順に。detailsならHEADして種類・元の保存時刻・メモも返す。"""
+        validate_slot_name(slot)
+        prefix = f"backups/{slot}/"
+        paginator = self.s3.get_paginator("list_objects_v2")
+        objects = [
+            o
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix)
+            for o in page.get("Contents", [])
+            if o["Key"].endswith("/state.tar.zst") and o["Key"].count("/") == 3
+        ]
+        backups = [
+            {
+                "name": o["Key"].split("/")[2],
+                "created_at": o["LastModified"],
+                "size": o["Size"],
+            }
+            for o in objects
+        ]
+        if details and backups:
+            with ThreadPoolExecutor(max_workers=min(HEAD_WORKERS, len(backups))) as pool:
+                heads = list(
+                    pool.map(lambda b: self._head(self._backup_key(slot, b["name"])), backups)
+                )
+            for backup, head in zip(backups, heads):
+                metadata = (head or {}).get("Metadata", {})
+                saved = metadata.get("source-saved-at")
+                backup.update(
+                    kind=metadata.get("kind"),
+                    note=unquote(metadata["note"]) if metadata.get("note") else None,
+                    saved_at=datetime.fromisoformat(saved) if saved else None,
+                )
+        return sorted(backups, key=lambda b: b["created_at"], reverse=True)
+
+    def list_state_versions(self, slot: str, details: bool = True) -> list[dict]:
+        """stateの版（現行と、Versioningで残っている過去の版）を新しい順に。"""
+        validate_slot_name(slot)
+        key = self._state_key(slot)
+        paginator = self.s3.get_paginator("list_object_versions")
+        versions = [
+            {
+                "version_id": v["VersionId"],
+                "saved_at": v["LastModified"],
+                "size": v["Size"],
+                "is_latest": v["IsLatest"],
+            }
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=key)
+            for v in page.get("Versions", [])
+            if v["Key"] == key
+        ]
+        if details and versions:
+            with ThreadPoolExecutor(max_workers=min(HEAD_WORKERS, len(versions))) as pool:
+                heads = list(pool.map(lambda v: self._head(key, v["version_id"]), versions))
+            for version, head in zip(versions, heads):
+                version["kind"] = (head or {}).get("Metadata", {}).get("kind")
+        return sorted(versions, key=lambda v: v["saved_at"], reverse=True)
+
+    def restore_source(self, slot: str, source: str) -> dict:
+        """復元元（"backup:<name>" または "version:<VersionId>"）を確かめ、固定する版を返す。"""
+        self.load_slot(slot)
+        kind, _, ident = source.partition(":")
+        if kind == "backup":
+            try:
+                validate_slot_name(ident)
+            except SlotError as e:
+                raise RestoreError("バックアップ名が正しくありません。") from e
+            key = self._backup_key(slot, ident)
+            head = self._head(key)
+            label = ident
+        elif kind == "version" and ident:
+            key = self._state_key(slot)
+            try:
+                head = self._head(key, ident)
+            except ClientError as e:
+                # 形式の正しくないVersionIdは400で返る
+                if _error_code(e) in ("400", "InvalidArgument"):
+                    head = None
+                else:
+                    raise
+            label = None
+        else:
+            raise RestoreError("復元元の指定が正しくありません。")
+        if head is None:
+            raise RestoreError("指定したバックアップが見つかりません。")
+        if head["ContentLength"] > MAX_COPY_BYTES:
+            raise RestoreError("5GiBを超えるstateはこのコマンドで復元できません。")
+        metadata = head.get("Metadata", {})
+        saved = metadata.get("source-saved-at")
+        return {
+            "source": source,
+            "kind": kind,
+            "name": label,
+            "key": key,
+            "version_id": head["VersionId"],
+            "saved_at": datetime.fromisoformat(saved) if saved else head["LastModified"],
+            "state_kind": metadata.get("kind"),
+            "size": head["ContentLength"],
+            "content_type": head.get("ContentType", "binary/octet-stream"),
+            "metadata": {k: v for k, v in metadata.items() if k in STATE_METADATA},
+        }
+
+    def restore(self, slot: str, source: str, requested_by: str, backup_name: str) -> dict:
+        """停止中のSlotのstateを復元元で置き換える。今のstateは backup_name で先に保存する。
+
+        復元の間はlockを持ち、起動させない。稼働中・起動処理中ならAlreadyRunning。
+        """
+        target = self.restore_source(slot, source)
+        lock_version = self.acquire_lock(slot, requested_by, purpose="restore")
+        try:
+            current = self._head(self._state_key(slot))
+            if (
+                current
+                and target["key"] == self._state_key(slot)
+                and current["VersionId"] == target["version_id"]
+            ):
+                raise RestoreError("指定した版は現在のstateです。")
+            pre_restore = (
+                self._copy_state_to_backup(slot, backup_name, current, "復元前の自動バックアップ")
+                if current
+                else None
+            )
+            condition = {"IfMatch": current["ETag"]} if current else {"IfNoneMatch": "*"}
+            try:
+                result = self.s3.copy_object(
+                    Bucket=self.bucket,
+                    Key=self._state_key(slot),
+                    CopySource={
+                        "Bucket": self.bucket,
+                        "Key": target["key"],
+                        "VersionId": target["version_id"],
+                    },
+                    MetadataDirective="REPLACE",
+                    Metadata={**target["metadata"], "restored-from": source},
+                    ContentType=target["content_type"],
+                    TaggingDirective="REPLACE",
+                    **condition,
+                )
+            except ClientError as e:
+                if _error_code(e) in CONFLICT:
+                    raise RestoreError(
+                        "復元の途中でstateが更新されました。状態を確認してからやり直してください。"
+                    ) from e
+                raise
+        finally:
+            self.delete_lock_version(slot, lock_version)
+        return {**target, "pre_restore": pre_restore, "restored_version_id": result["VersionId"]}

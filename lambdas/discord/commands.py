@@ -69,6 +69,27 @@ COMMANDS = [
             },
             {
                 "type": 1,
+                "name": "backups",
+                "description": "名前付きバックアップとstateの世代を表示し、復元するものを選べる",
+                "options": [SLOT_OPTION],
+            },
+            {
+                "type": 1,
+                "name": "restore",
+                "description": "停止中のSlotのstateをバックアップから戻す（確認ボタンを表示）",
+                "options": [
+                    SLOT_OPTION,
+                    {
+                        "type": 3,
+                        "name": "backup",
+                        "description": "復元元（名前付きバックアップまたはstateの世代）",
+                        "required": True,
+                        "autocomplete": True,
+                    },
+                ],
+            },
+            {
+                "type": 1,
                 "name": "history",
                 "description": "直近の稼働記録（時間・タイプ・起動者・停止理由・料金）を表示する",
                 "options": [SLOT_OPTION],

@@ -27,6 +27,7 @@ from controller import (
     Controller,
     InstanceTypeError,
     LaunchError,
+    RestoreError,
     SlotNotFound,
     UpdateConflict,
 )
@@ -178,7 +179,30 @@ def autocomplete(interaction: dict) -> list[dict]:
     focused = next((name for name, o in options.items() if o.get("focused")), "slot")
     if focused in ("instance_type", "instance_types"):
         return instance_type_choices(options, focused)
+    if focused == "backup":
+        return restore_choices(options)
     return slot_choices(options)
+
+
+def restore_choices(options: dict) -> list[dict]:
+    """復元元の候補。名前付きバックアップと、現行以外のstateの版。"""
+    slot = options.get("slot", {}).get("value")
+    typed = str(options["backup"].get("value", "")).lower()
+    if not slot:
+        return []
+    try:
+        backups = ctl.list_backups(slot, details=False)
+        versions = ctl.list_state_versions(slot, details=False)
+    except Exception:
+        logger.exception("failed to list restore sources")
+        return []
+    choices = [views.restore_option(slot, b=b) for b in backups]
+    choices += [views.restore_option(slot, v=v) for v in versions if not v["is_latest"]]
+    return [
+        {"name": c["label"][:CHOICE_MAX_LENGTH], "value": c["value"]}
+        for c in choices
+        if typed in c["label"].lower() or typed in c["value"]
+    ][:25]
 
 
 def instance_type_choices(options: dict, focused: str) -> list[dict]:
@@ -254,10 +278,12 @@ def process_interaction(interaction: dict) -> None:
         name, options = _subcommand(interaction)
         values = {k: o.get("value") for k, o in options.items()}
     else:
-        # custom_idは "<操作>:<slot>" または "<操作>:<slot>:<instance_id>"
+        # custom_idは "<操作>:<slot>" または "<操作>:<slot>:<対象>"。
+        # 選択メニューでは選ばれた値が対象になる
         name, _, rest = interaction["data"]["custom_id"].partition(":")
-        slot, _, instance_id = rest.partition(":")
-        values = {"slot": slot, "instance_id": instance_id}
+        slot, _, target = rest.partition(":")
+        selected = interaction["data"].get("values") or []
+        values = {"slot": slot, "target": selected[0] if selected else target}
 
     try:
         reply = run_command(name, values, _user(interaction))
@@ -287,7 +313,15 @@ def run_command(name: str, options: dict, user: dict) -> dict:
                 return confirm_force_stop(options["slot"])
             return stop(options["slot"], user)
         if name == "force-stop":
-            return force_stop(options["slot"], options["instance_id"], user)
+            return force_stop(options["slot"], options["target"], user)
+        if name == "backups":
+            return backup_list(options["slot"])
+        if name == "restore":
+            return confirm_restore(options["slot"], options["backup"])
+        if name == "restore-select":
+            return confirm_restore(options["slot"], options["target"])
+        if name == "restore-run":
+            return run_restore(options["slot"], options["target"], user)
         if name == "status":
             slot = options.get("slot")
             slots = [slot] if slot else ctl.list_slots()
@@ -318,6 +352,8 @@ def run_command(name: str, options: dict, user: dict) -> dict:
         return views.error("Slotの設定が正しくありません", f"`{e}`")
     except BackupError as e:
         return views.error("バックアップできませんでした", str(e))
+    except RestoreError as e:
+        return views.error("復元できませんでした", str(e))
     except InstanceTypeError as e:
         return views.error("このインスタンスタイプは使えません", str(e))
     except UpdateConflict:
@@ -439,6 +475,8 @@ def start(
     except AlreadyRunning as e:
         if e.instance_id:
             return views.already_running(slot_status(slot))
+        if e.purpose == "restore":
+            return views.restoring(slot)
         return views.launch_in_progress(slot)
     try:
         security_group_id = ctl.sync_security_group(slot, config["ports"])
@@ -536,6 +574,32 @@ def force_stop(slot: str, instance_id: str, user: dict) -> dict:
     ctl.request_stop(instance_id, True)
     update_session(slot, instance_id, forced=True)
     return views.stopping(slot, True, user["name"])
+
+
+def backup_list(slot: str) -> dict:
+    ctl.load_slot(slot)  # 存在確認
+    running = ctl.running_instance(slot) is not None
+    return views.backup_list(slot, ctl.list_backups(slot), ctl.list_state_versions(slot), running)
+
+
+def confirm_restore(slot: str, source: str) -> dict:
+    """復元はすぐに実行せず、復元元を示して確認ボタンを返す。"""
+    target = ctl.restore_source(slot, source)
+    if ctl.running_instance(slot) is not None:
+        raise RestoreError("稼働中は復元できません。停止してから実行してください。")
+    if len(views.restore_run_id(slot, source)) > views.CUSTOM_ID_MAX_LENGTH:
+        raise RestoreError("バックアップ名が長すぎるため、Discordから復元できません。")
+    return views.confirm_restore(slot, target)
+
+
+def run_restore(slot: str, source: str, user: dict) -> dict:
+    backup_name = "pre-restore-" + datetime.now(JST).strftime("%Y%m%d-%H%M%S")
+    try:
+        result = ctl.restore(slot, source, user["name"], backup_name)
+    except AlreadyRunning as e:
+        reason = "復元中" if e.purpose == "restore" else "稼働中か起動処理中"
+        raise RestoreError(f"{reason}のため復元できません。") from e
+    return views.restored(slot, result, user["name"])
 
 
 # --- EventBridge ---

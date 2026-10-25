@@ -780,6 +780,163 @@ def test_cost_report(monkeypatch, sent):
     assert "正しくありません" in _text(sent[1][1])
 
 
+BACKUPS = [
+    {
+        "name": "before-update",
+        "created_at": datetime(2026, 10, 24, 12, tzinfo=timezone.utc),
+        "size": 2048,
+        "kind": "final",
+        "note": "Mod更新前",
+        "saved_at": datetime(2026, 10, 24, 11, tzinfo=timezone.utc),
+    }
+]
+VERSIONS = [
+    {
+        "version_id": "v-now",
+        "saved_at": datetime(2026, 10, 25, 5, tzinfo=timezone.utc),
+        "size": 4096,
+        "is_latest": True,
+        "kind": "checkpoint",
+    },
+    {
+        "version_id": "v-old",
+        "saved_at": datetime(2026, 10, 25, 4, tzinfo=timezone.utc),
+        "size": 4096,
+        "is_latest": False,
+        "kind": "final",
+    },
+]
+
+
+class BackupController(FakeController):
+    def __init__(self, running=False, **kw):
+        super().__init__(**kw)
+        self.running = running
+        self.restored = []
+
+    def running_instance(self, slot):
+        return RUNNING if self.running else None
+
+    def list_backups(self, slot, details=True):
+        return BACKUPS
+
+    def list_state_versions(self, slot, details=True):
+        return VERSIONS
+
+    def restore_source(self, slot, source):
+        if source != "backup:before-update":
+            raise ctl.RestoreError("指定したバックアップが見つかりません。")
+        return {
+            "source": source,
+            "kind": "backup",
+            "name": "before-update",
+            "saved_at": BACKUPS[0]["saved_at"],
+            "state_kind": "final",
+            "size": 2048,
+        }
+
+    def restore(self, slot, source, user, backup_name):
+        self.restored.append((slot, source, user, backup_name))
+        return {**self.restore_source(slot, source), "pre_restore": {"name": backup_name}}
+
+
+def _select(custom_id, value):
+    interaction = _button(custom_id)
+    interaction["data"]["values"] = [value]
+    return interaction
+
+
+def test_backups_lists_and_offers_restore(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", BackupController())
+    app.process_interaction(_command("backups", {"slot": "mc"}))
+    message = sent[0][1]
+    text = _text(message)
+    assert "`before-update`" in text and "メモ: Mod更新前" in text and "停止時" in text
+    assert "**現行**" in text
+    (select,) = [
+        item
+        for container in message["components"]
+        for component in container["components"]
+        if component.get("type") == 1  # Action Row
+        for item in component["components"]
+    ]
+    assert select["custom_id"] == "restore-select:mc"
+    # 現行の版は復元元に出さない
+    assert [o["value"] for o in select["options"]] == ["backup:before-update", "version:v-old"]
+
+
+def test_backups_while_running_has_no_select(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", BackupController(running=True))
+    app.process_interaction(_command("backups", {"slot": "mc"}))
+    assert "稼働中は復元できません" in _text(sent[0][1])
+    assert _custom_ids(sent[0][1]) == []
+
+
+def test_restore_asks_for_confirmation_then_runs(monkeypatch, sent):
+    fake = BackupController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("restore", {"slot": "mc", "backup": "backup:before-update"}))
+    assert fake.restored == []
+    assert _custom_ids(sent[0][1]) == ["restore-run:mc:backup:before-update"]
+    assert "自動的にバックアップ" in _text(sent[0][1])
+
+    app.process_interaction(_button("restore-run:mc:backup:before-update"))
+    ((slot, source, user, backup_name),) = fake.restored
+    assert (slot, source, user) == ("mc", "backup:before-update", "unknown")
+    assert re.fullmatch(r"pre-restore-\d{8}-\d{6}", backup_name)
+    assert "復元しました" in _text(sent[1][1]) and backup_name in _text(sent[1][1])
+
+
+def test_restore_select_shows_confirmation(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", BackupController())
+    app.process_interaction(_select("restore-select:mc", "backup:before-update"))
+    assert _custom_ids(sent[0][1]) == ["restore-run:mc:backup:before-update"]
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_restore_errors(monkeypatch, sent, running):
+    monkeypatch.setattr(app, "ctl", BackupController(running=running))
+    source = "backup:before-update" if running else "backup:missing"
+    app.process_interaction(_command("restore", {"slot": "mc", "backup": source}))
+    assert "復元できませんでした" in _text(sent[0][1])
+
+
+def test_restore_run_while_locked(monkeypatch, sent):
+    fake = BackupController()
+
+    def locked(*args):
+        raise ctl.AlreadyRunning(None, "restore")
+
+    fake.restore = locked
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_button("restore-run:mc:backup:before-update"))
+    assert "復元中のため" in _text(sent[0][1])
+
+
+def test_start_during_restore(monkeypatch, sent):
+    fake = FakeController()
+
+    def locked(*args, **kw):
+        raise ctl.AlreadyRunning(None, "restore")
+
+    fake.acquire_lock = locked
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("start", {"slot": "mc"}))
+    assert "復元中" in _text(sent[0][1])
+
+
+def test_restore_autocomplete(monkeypatch):
+    monkeypatch.setattr(app, "ctl", BackupController())
+    interaction = _command("restore", {"slot": "mc", "backup": ""})
+    interaction["data"]["options"][0]["options"][1]["focused"] = True
+    interaction["type"] = app.AUTOCOMPLETE
+    choices = _body(app.handler(_http_event(interaction), CONTEXT))["data"]["choices"]
+    assert choices == [
+        {"name": "名前付き: before-update（10/24 20:00 保存）", "value": "backup:before-update"},
+        {"name": "世代: 10/25 13:00 · 4.0 KB", "value": "version:v-old"},
+    ]
+
+
 def test_slot_list_shows_sessions_and_month_total(monkeypatch, sent):
     fake = FakeController()
     fake.list_slots = lambda: ["mc", "other"]

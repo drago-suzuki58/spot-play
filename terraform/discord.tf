@@ -117,6 +117,44 @@ data "aws_iam_policy_document" "discord" {
     }
   }
 
+  # /spot backups と /spot restore
+  statement {
+    sid       = "ListStateVersions"
+    actions   = ["s3:ListBucketVersions"]
+    resources = [aws_s3_bucket.main.arn]
+  }
+
+  statement {
+    sid       = "ReadBackups"
+    actions   = ["s3:GetObject", "s3:GetObjectVersion"]
+    resources = ["${aws_s3_bucket.main.arn}/backups/*/state.tar.zst"]
+  }
+
+  # 復元。読んだ版のETagを付けた上書き（stateがなければ新規作成）だけを許す
+  statement {
+    sid       = "RestoreStateOverwrite"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.main.arn}/slots/*/state.tar.zst"]
+
+    condition {
+      test     = "Null"
+      variable = "s3:if-match"
+      values   = ["false"]
+    }
+  }
+
+  statement {
+    sid       = "RestoreStateCreate"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.main.arn}/slots/*/state.tar.zst"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "s3:if-none-match"
+      values   = ["*"]
+    }
+  }
+
   statement {
     sid       = "Sessions"
     actions   = ["s3:GetObject", "s3:PutObject"]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 IS_COMPONENTS_V2 = 1 << 15
 EPHEMERAL = 1 << 6
@@ -387,6 +387,147 @@ def backup_saved(slot: str, name: str, state: dict) -> dict:
         f"**名前**　`{name}`\n{note}**元の保存**　<t:{saved}:f>（{kind}）\n"
         "S3に保存済みのstateをコピーしました。現在のプレイ状況を保存する操作ではありません。",
     )
+
+
+# --- バックアップの一覧と復元 ---
+
+JST = timezone(timedelta(hours=9), "JST")
+CUSTOM_ID_MAX_LENGTH = 100
+# 一覧に表示する名前付きバックアップの数（文字数の上限に収める）
+BACKUP_LIST_LIMIT = 15
+VERSION_LIST_LIMIT = 10
+SELECT_OPTION_LIMIT = 25
+
+
+def _jst(value: datetime) -> str:
+    """autocompleteや選択肢では <t:…> が使えないため、日本時間の文字列にする。"""
+    return value.astimezone(JST).strftime("%m/%d %H:%M")
+
+
+def restore_run_id(slot: str, source: str) -> str:
+    return f"restore-run:{slot}:{source}"
+
+
+def restore_option(slot: str, b: dict | None = None, v: dict | None = None) -> dict:
+    """復元元の選択肢。valueは "backup:<name>" または "version:<VersionId>"。"""
+    if b is not None:
+        saved = b.get("saved_at")
+        when = f"{_jst(saved)} 保存" if saved else f"{_jst(b['created_at'])} 作成"
+        kind = KINDS.get(b.get("kind") or "", "")
+        return {
+            "label": f"名前付き: {b['name']}（{when}）",
+            "value": f"backup:{b['name']}",
+            "description": " · ".join(x for x in (kind, size_text(b["size"]), b.get("note")) if x),
+        }
+    kind = KINDS.get(v.get("kind") or "", "")
+    return {
+        "label": f"世代: {_jst(v['saved_at'])} · {size_text(v['size'])}"
+        + ("（現行）" if v["is_latest"] else ""),
+        "value": f"version:{v['version_id']}",
+        "description": kind,
+    }
+
+
+def _backup_line(b: dict) -> str:
+    parts = [f"`{b['name']}`"]
+    if b.get("saved_at"):
+        kind = KINDS.get(b.get("kind") or "", "不明")
+        parts.append(f"元の保存 <t:{int(b['saved_at'].timestamp())}:f>（{kind}）")
+    else:
+        parts.append(f"<t:{int(b['created_at'].timestamp())}:f> 作成")
+    parts.append(size_text(b["size"]))
+    if b.get("note"):
+        parts.append(f"メモ: {b['note']}")
+    return " · ".join(parts)
+
+
+def _version_line(v: dict) -> str:
+    parts = [
+        f"<t:{int(v['saved_at'].timestamp())}:f>",
+        KINDS.get(v.get("kind") or "", "種類不明"),
+        size_text(v["size"]),
+    ]
+    if v["is_latest"]:
+        parts.append("**現行**")
+    return " · ".join(parts)
+
+
+def backup_list(slot: str, backups: list[dict], versions: list[dict], running: bool) -> dict:
+    lines = [f"**名前付き**（{len(backups)}件）"]
+    lines += [_backup_line(b) for b in backups[:BACKUP_LIST_LIMIT]] or ["なし"]
+    if len(backups) > BACKUP_LIST_LIMIT:
+        lines.append(f"ほか{len(backups) - BACKUP_LIST_LIMIT}件")
+    lines.append("**stateの世代**")
+    lines += [_version_line(v) for v in versions[:VERSION_LIST_LIMIT]] or ["なし"]
+    if len(versions) > VERSION_LIST_LIMIT:
+        lines.append(f"ほか{len(versions) - VERSION_LIST_LIMIT}件")
+    lines.append("-# 過去の世代は少なくとも7日間残り、7日を過ぎても新しい5世代は残ります。")
+
+    options = [restore_option(slot, b=b) for b in backups]
+    options += [restore_option(slot, v=v) for v in versions if not v["is_latest"]]
+    # 確認ボタンのcustom_idに収まらないものは選べない
+    options = [
+        {
+            "label": o["label"][:100],
+            "value": o["value"],
+            **({"description": o["description"][:100]} if o["description"] else {}),
+        }
+        for o in options
+        if len(restore_run_id(slot, o["value"])) <= CUSTOM_ID_MAX_LENGTH
+    ][:SELECT_OPTION_LIMIT]
+    extra = []
+    if running:
+        lines.append("-# 稼働中は復元できません。")
+    elif options:
+        select = {
+            "type": 3,
+            "custom_id": f"restore-select:{slot}",
+            "placeholder": "復元するものを選ぶ",
+            "options": options,
+        }
+        extra = [separator(), row(select)]
+    return message(card(BLUE, f"{slot} のバックアップ", "\n".join(lines), *extra))
+
+
+def _restore_source_text(target: dict) -> str:
+    kind = KINDS.get(target.get("state_kind") or "", "種類不明")
+    saved = f"<t:{int(target['saved_at'].timestamp())}:f>（{kind}）"
+    if target["kind"] == "backup":
+        return f"バックアップ `{target['name']}` · 元の保存 {saved}"
+    return f"stateの世代 · {saved}"
+
+
+def confirm_restore(slot: str, target: dict) -> dict:
+    return message(
+        card(
+            ORANGE,
+            f"{slot} を復元しますか？",
+            f"**復元元**　{_restore_source_text(target)} · {size_text(target['size'])}\n"
+            "今のstateは `pre-restore-<日時>` という名前で自動的にバックアップしてから置き換えます。"
+            "復元の間は起動できません。",
+            separator(),
+            row(button("復元する", restore_run_id(slot, target["source"]), DANGER)),
+        )
+    )
+
+
+def restored(slot: str, result: dict, user: str) -> dict:
+    pre = result.get("pre_restore")
+    pre_text = (
+        f"**復元前のstate**　`{pre['name']}` にバックアップしました"
+        if pre
+        else "**復元前のstate**　なし"
+    )
+    return notice(
+        GREEN,
+        f"{slot} を復元しました",
+        f"**復元元**　{_restore_source_text(result)}\n{pre_text}\n"
+        f"{user} が復元しました。次回の起動から復元したstateで始まります。",
+    )
+
+
+def restoring(slot: str) -> dict:
+    return notice(BLUE, f"{slot} は復元中です", "復元が終わってから起動してください。")
 
 
 # --- 通知 ---

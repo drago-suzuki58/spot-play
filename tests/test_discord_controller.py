@@ -531,14 +531,24 @@ def _backup_controller(monkeypatch):
     return c, Stubber(s3)
 
 
-def _copy_params(**directive):
+SOURCE_METADATA = {
+    "kind": "checkpoint",
+    "clean": "false",
+    "source-saved-at": NOW.isoformat(),
+    "source-version-id": "source-v1",
+}
+
+
+def _copy_params(metadata=None, content_type="binary/octet-stream"):
     return {
         "Bucket": "b",
         "Key": "backups/mc/test/state.tar.zst",
         "CopySource": {"Bucket": "b", "Key": "slots/mc/state.tar.zst", "VersionId": "source-v1"},
         "IfNoneMatch": "*",
+        "MetadataDirective": "REPLACE",
+        "Metadata": metadata or SOURCE_METADATA,
+        "ContentType": content_type,
         "TaggingDirective": "REPLACE",
-        **(directive or {"MetadataDirective": "COPY"}),
     }
 
 
@@ -546,9 +556,7 @@ def test_backup_note_is_added_to_original_metadata(monkeypatch):
     c, stub = _backup_controller(monkeypatch)
     stub.add_response("head_object", {**HEAD, "ContentType": "application/zstd"})
     expected = _copy_params(
-        MetadataDirective="REPLACE",
-        Metadata={"kind": "checkpoint", "clean": "false", "note": "Mod%E6%9B%B4%E6%96%B0%E5%89%8D"},
-        ContentType="application/zstd",
+        {**SOURCE_METADATA, "note": "Mod%E6%9B%B4%E6%96%B0%E5%89%8D"}, "application/zstd"
     )
     stub.add_response("copy_object", {"VersionId": "backup-v1"}, expected)
     with stub:
@@ -558,19 +566,18 @@ def test_backup_note_is_added_to_original_metadata(monkeypatch):
     stub.assert_no_pending_responses()
 
 
-def test_backup_pins_source_version_and_preserves_metadata(monkeypatch):
+def test_backup_pins_source_version_and_records_source(monkeypatch):
     c, stub = _backup_controller(monkeypatch)
-    stub.add_response("head_object", HEAD, {"Bucket": "b", "Key": "slots/mc/state.tar.zst"})
+    # Runnerが付けない値は引き継がない
+    head = {**HEAD, "Metadata": {**HEAD["Metadata"], "unexpected": "x"}}
+    stub.add_response("head_object", head, {"Bucket": "b", "Key": "slots/mc/state.tar.zst"})
     stub.add_response("copy_object", {"VersionId": "backup-v1"}, _copy_params())
     with stub:
         result = c.backup("mc", "test")
-    assert result == {
-        "key": "backups/mc/test/state.tar.zst",
-        "version_id": "backup-v1",
-        "saved_at": NOW,
-        "kind": "checkpoint",
-        "clean": "false",
-    }
+    assert result["key"] == "backups/mc/test/state.tar.zst"
+    assert result["version_id"] == "backup-v1"
+    assert result["saved_at"] == NOW
+    assert result["kind"] == "checkpoint"
     stub.assert_no_pending_responses()
 
 

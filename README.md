@@ -127,6 +127,8 @@ MINECRAFT_EULA=true bash examples/minecraft-java/make-neoforge-base.sh base.tar.
 | `/spot history <slot>` | 直近10回の稼働（日時、時間、タイプ、起動者、停止理由、料金）を表示する |
 | `/spot cost [month]` | 月（`YYYY-MM`、UTC。省略時は今月）のSlotごとの料金・回数・稼働時間と合計を表示する |
 | `/spot backup <slot> [name] [note]` | S3上の保存済みstateを名前付きでコピーする。稼働中でも実行可 |
+| `/spot backups <slot>` | 名前付きバックアップとstateの世代を表示する。停止中なら選択メニューから復元元を選べる |
+| `/spot restore <slot> <backup>` | 停止中のSlotのstateを、名前付きバックアップまたはstateの世代で置き換える。確認ボタンを表示し、今のstateは自動でバックアップする |
 | `/spot config <slot> <instance_types>` | S3上の `slot.json` の `instance_types` をカンマ区切りの指定（8個まで、優先順）に書き換える。次回の起動から反映 |
 
 Slot名の入力候補には稼働中・停止中を併記します。`market:オンデマンド` は `slot.json` の `allow_on_demand_fallback` の設定によらず使えます（この設定はSpotが取れなかったときの自動切り替えだけを決めます）。
@@ -141,7 +143,7 @@ Slot名の入力候補には稼働中・停止中を併記します。`market:�
 
 `instance_type` を指定した起動では、そのタイプだけを3つのAZで試します。取れなくても `slot.json` のタイプには切り替えません。
 
-`/spot config` は `instance_types` 以外のフィールドを変えずに、`slot.json` をインデント2のJSONとして書き戻します。手書きの書式は保持しません。S3上の `slot.json` が正となるため、手元のファイルからアップロードし直す前に `aws s3 cp s3://<bucket>/slots/<slot>/slot.json .` で取得し直してください。以前の版はS3 Versioningで7日間・5世代まで残ります。
+`/spot config` は `instance_types` 以外のフィールドを変えずに、`slot.json` をインデント2のJSONとして書き戻します。手書きの書式は保持しません。S3上の `slot.json` が正となるため、手元のファイルからアップロードし直す前に `aws s3 cp s3://<bucket>/slots/<slot>/slot.json .` で取得し直してください。以前の版はS3 Versioningで残ります（少なくとも7日間。7日を過ぎても新しい5世代は残ります）。
 
 インスタンスタイプの入力候補には、vCPU・メモリと現在のSpot単価（AZの最安値）を表示します。
 
@@ -159,11 +161,20 @@ Slot名の入力候補には稼働中・停止中を併記します。`market:�
 
 DMや他のサーバーからの操作は受け付けません。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
 
-### バックアップと手動復元
+### バックアップと復元
 
-バックアップ先は `backups/<slot>/<name>/state.tar.zst` です。名前は小文字の英数字とハイフンのみで、省略すると日本時間の日時（例: `20261025-153000`）になります。同名への上書きは拒否します。`note` に書いたメモ（100文字まで）は、元のstateのメタデータに加えて `note` としてパーセントエンコードで保存します。元の保存時刻と種類をDiscordに表示します。実行時のプレイ状況を新たに保存する操作ではなく、最新のcheckpointまたは停止時のstateのコピーです。上限は5GiB、自動削除はありません。
+バックアップ先は `backups/<slot>/<name>/state.tar.zst` です。名前は小文字の英数字とハイフンのみで、省略すると日本時間の日時（例: `20261025-153000`）になります。同名への上書きは拒否します。`note` に書いたメモ（100文字まで）は `note` としてパーセントエンコードで保存します。元のstateのメタデータ（`kind` などRunnerが付けるもの）に加えて、元の保存時刻と版を `source-saved-at` / `source-version-id` に残します。実行時のプレイ状況を新たに保存する操作ではなく、最新のcheckpointまたは停止時のstateのコピーです。上限は5GiB、自動削除はありません。
 
-復元コマンドはありません。手動復元は、Slotを正常に停止し、EC2の終了とlockの解放まで確認してから行ってください。復元前の状態を別名でバックアップし、復元作業中は他の人が起動しないようにします。
+`/spot backups <slot>` は、名前付きバックアップ（新しい順に15件）とstateの世代（S3 Versioningの版、新しい順に10件）を表示します。停止中なら、選択メニューから復元元を選べます。`source-saved-at` のない以前のバックアップは、作成時刻を表示します。
+
+`/spot restore <slot> <backup>`（または一覧の選択メニュー）は、確認ボタンを押すと次の順に復元します。
+
+1. lockを作り、復元の間は起動できないようにします。稼働中・起動処理中なら復元しません
+2. 今のstateを `pre-restore-<日本時間の日時>` という名前でバックアップします
+3. 復元元の版を固定して、`slots/<slot>/state.tar.zst` にコピーします。手順2で読んだ版から変わっていれば中止します
+4. lockを消します。次回の起動から、復元したstateで始まります
+
+復元したstateには、復元元のメタデータに加えて `restored-from`（`backup:<name>` / `version:<VersionId>`）を付けます。5GiBを超えるstateは、次のように手動で復元してください。Slotを正常に停止し、EC2の終了とlockの解放まで確認してから行い、作業中は他の人が起動しないようにします。
 
 ```bash
 B=$(terraform -chdir=terraform output -raw bucket)
