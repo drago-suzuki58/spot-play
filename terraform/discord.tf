@@ -156,6 +156,12 @@ data "aws_iam_policy_document" "discord" {
   }
 
   statement {
+    sid       = "ReadRuntimeReports"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.main.arn}/runtime/*"]
+  }
+
+  statement {
     sid       = "Sessions"
     actions   = ["s3:GetObject", "s3:PutObject"]
     resources = ["${aws_s3_bucket.main.arn}/sessions/*"]

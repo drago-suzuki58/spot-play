@@ -64,5 +64,15 @@ def followup(application_id: str, token: str, message: dict) -> None:
     request("POST", f"/webhooks/{application_id}/{token}", message)
 
 
-def send_message(bot_token: str, channel_id: str, message: dict) -> None:
-    request("POST", f"/channels/{channel_id}/messages", message, bot_token=bot_token)
+def send_message(bot_token: str, channel_id: str, message: dict) -> dict:
+    """送ったメッセージ（idを含む）を返す。"""
+    return request("POST", f"/channels/{channel_id}/messages", message, bot_token=bot_token)
+
+
+def edit_message(bot_token: str, channel_id: str, message_id: str, message: dict) -> None:
+    path = f"/channels/{channel_id}/messages/{message_id}"
+    request("PATCH", path, message, bot_token=bot_token)
+
+
+def delete_message(bot_token: str, channel_id: str, message_id: str) -> None:
+    request("DELETE", f"/channels/{channel_id}/messages/{message_id}", bot_token=bot_token)

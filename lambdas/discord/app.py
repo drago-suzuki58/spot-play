@@ -312,6 +312,8 @@ def run_command(name: str, options: dict, user: dict) -> dict:
             if options.get("force"):
                 return confirm_force_stop(options["slot"])
             return stop(options["slot"], user)
+        if name == "stop-confirm":
+            return confirmed_stop(options["slot"], options["target"], user)
         if name == "force-stop":
             return force_stop(options["slot"], options["target"], user)
         if name == "backups":
@@ -405,10 +407,27 @@ def _current_or_last_session(slot: str, instance: dict | None) -> dict | None:
     return latest[0] if latest else None
 
 
+# この時間より古い報告は、表示はしても判断（stopの確認）には使わない
+RUNTIME_FRESH_SECONDS = 180
+
+
+def runtime_of(slot: str, instance: dict | None) -> dict | None:
+    """稼働中のインスタンスの報告。別のインスタンスの報告は使わない。古ければ stale=True。"""
+    if instance is None:
+        return None
+    runtime = _safe("runtime", lambda: ctl.runtime(slot))
+    if not runtime or runtime.get("instance_id") != instance["InstanceId"]:
+        return None
+    updated = parse_time(runtime.get("updated_at"))
+    age = (_now() - updated).total_seconds() if updated else None
+    return {**runtime, "stale": age is None or age > RUNTIME_FRESH_SECONDS}
+
+
 def slot_status(slot: str) -> dict:
-    """status表示用。稼働中なら今回の記録、停止中なら前回の記録を添える。"""
+    """status表示用。稼働中なら今回の記録と報告、停止中なら前回の記録を添える。"""
     status = ctl.status(slot)
     status["config"] = _config(slot)
+    status["runtime"] = runtime_of(slot, status["instance"])
     status["session"] = _safe("session", lambda: _current_or_last_session(slot, status["instance"]))
     if status["session"]:
         status["session_cost"] = _safe("session cost", lambda: record_cost(status["session"]))
@@ -437,6 +456,7 @@ def slot_entry(slot: str) -> dict:
         "session": session,
         "session_cost": _safe("session cost", lambda: record_cost(session)) if session else None,
         "month_usd": sum(c for c in costs if c is not None),
+        "runtime": runtime_of(slot, instance),
     }
 
 
@@ -491,11 +511,12 @@ def start(
         ctl.delete_lock_version(slot, lock_version)
         raise
     ctl.record_instance(slot, lock_version, launched["instance_id"])
-    record_session(slot, config, launched, user)
+    record = record_session(slot, config, launched, user)
+    post_progress(slot, launched["instance_id"], record)
     return views.starting(slot, launched, user["name"], overridden=bool(instance_type))
 
 
-def record_session(slot: str, config: dict, launched: dict, user: dict) -> None:
+def record_session(slot: str, config: dict, launched: dict, user: dict) -> dict:
     """稼働の記録を作る。失敗しても起動は続ける（料金が出ないだけ）。"""
     hourly = _safe(
         "hourly prices",
@@ -520,15 +541,37 @@ def record_session(slot: str, config: dict, launched: dict, user: dict) -> None:
         "hourly_usd": hourly,
     }
     _safe("session record", lambda: session_store.create(record))
+    return record
+
+
+def post_progress(slot: str, instance_id: str, record: dict) -> None:
+    """起動の進捗を通知チャンネルに出す。以後RunnerProgressで同じメッセージを編集する。"""
+    sent = _safe("progress message", lambda: notify(views.progress(slot, record)))
+    if sent and sent.get("id"):
+        update_session(slot, instance_id, progress_message_id=sent["id"])
+
+
+def refresh_progress(slot: str, record: dict | None) -> None:
+    if record and record.get("progress_message_id"):
+        _safe(
+            "progress edit",
+            lambda: discord_api.edit_message(
+                secret(BOT_TOKEN_PARAMETER),
+                NOTIFY_CHANNEL_ID,
+                record["progress_message_id"],
+                views.progress(slot, record),
+            ),
+        )
 
 
 def update_session(slot: str, instance_id: str | None, **fields) -> dict | None:
+    return change_session(slot, instance_id, lambda r: {**r, **fields})
+
+
+def change_session(slot: str, instance_id: str | None, change) -> dict | None:
     if not instance_id:
         return None
-    return _safe(
-        "session update",
-        lambda: session_store.update(slot, instance_id, lambda r: {**r, **fields}),
-    )
+    return _safe("session update", lambda: session_store.update(slot, instance_id, change))
 
 
 def parse_instance_types(value: str) -> list[str]:
@@ -549,11 +592,25 @@ def configure(slot: str, value: str) -> dict:
 
 
 def stop(slot: str, user: dict) -> dict:
+    """接続人数が0人と分かっているときだけすぐに止め、それ以外（接続中・不明）は確認する。"""
     ctl.load_slot(slot)  # 存在確認
     instance = ctl.running_instance(slot)
     if instance is None:
         return views.not_running(slot)
+    runtime = runtime_of(slot, instance)
+    players = None if runtime is None or runtime["stale"] else runtime.get("players")
+    if players != 0:
+        return views.confirm_stop(slot, instance["InstanceId"], players)
     ctl.request_stop(instance["InstanceId"], False)
+    return views.stopping(slot, False, user["name"])
+
+
+def confirmed_stop(slot: str, instance_id: str, user: dict) -> dict:
+    ctl.load_slot(slot)  # 存在確認
+    instance = ctl.running_instance(slot)
+    if instance is None or instance["InstanceId"] != instance_id:
+        return views.stop_target_gone(slot)
+    ctl.request_stop(instance_id, False)
     return views.stopping(slot, False, user["name"])
 
 
@@ -570,7 +627,7 @@ def force_stop(slot: str, instance_id: str, user: dict) -> dict:
     ctl.load_slot(slot)  # 存在確認
     instance = ctl.running_instance(slot)
     if instance is None or instance["InstanceId"] != instance_id:
-        return views.force_stop_target_gone(slot)
+        return views.stop_target_gone(slot)
     ctl.request_stop(instance_id, True)
     update_session(slot, instance_id, forced=True)
     return views.stopping(slot, True, user["name"])
@@ -605,8 +662,8 @@ def run_restore(slot: str, source: str, user: dict) -> dict:
 # --- EventBridge ---
 
 
-def notify(message: dict) -> None:
-    discord_api.send_message(secret(BOT_TOKEN_PARAMETER), NOTIFY_CHANNEL_ID, message)
+def notify(message: dict) -> dict:
+    return discord_api.send_message(secret(BOT_TOKEN_PARAMETER), NOTIFY_CHANNEL_ID, message)
 
 
 def requested_by_id(slot: str, instance_id: str | None) -> str | None:
@@ -633,13 +690,27 @@ def handle_runner_event(event: dict) -> None:
     instance_id = detail.get("instance_id")
     at = _event_time(event).isoformat()
 
-    if detail_type == "RunnerReady":
-        update_session(slot, instance_id, ready_at=at)
+    if detail_type == "RunnerProgress":
+        phase = {"phase": detail.get("phase", ""), "at": at}
+        record = change_session(
+            slot, instance_id, lambda r: {**r, "phases": [*r.get("phases", []), phase]}
+        )
+        refresh_progress(slot, record)
+    elif detail_type == "RunnerReady":
+        record = update_session(slot, instance_id, ready_at=at)
         try:
             dns = ctl.load_slot(slot)["dns"]
         except (SlotNotFound, SlotError):
             dns = "?"
-        notify(views.ready(slot, dns, requested_by_id(slot, instance_id)))
+        # 編集ではメンションが鳴らないため、進捗のメッセージは消して新しく通知する
+        if record and record.get("progress_message_id"):
+            _safe(
+                "progress delete",
+                lambda: discord_api.delete_message(
+                    secret(BOT_TOKEN_PARAMETER), NOTIFY_CHANNEL_ID, record["progress_message_id"]
+                ),
+            )
+        notify(views.ready(slot, dns, requested_by_id(slot, instance_id), record))
     elif detail_type == "RunnerStopping":
         reason = detail.get("reason", "")
         update_session(slot, instance_id, stopping_at=at, stop_reason=reason)
@@ -648,6 +719,9 @@ def handle_runner_event(event: dict) -> None:
         update_session(slot, instance_id, saved_at=at)
         notify(views.state_saved(slot))
     elif detail_type in views.WARNINGS:
+        if detail_type == "RunnerError" and detail.get("reason") == "start_failed":
+            record = update_session(slot, instance_id, start_error=detail.get("message", ""))
+            refresh_progress(slot, record)
         notify(views.warning(slot, detail_type, detail.get("message", "")))
     else:
         logger.info("ignored runner event: %s", detail_type)
@@ -664,6 +738,8 @@ def handle_ec2_event(event: dict) -> None:
     slot = tags["Slot"]
     ctl.release_lock(slot, instance_id)
     record = _safe("session finish", lambda: finish_session(slot, instance_id, _event_time(event)))
+    if record and not record.get("ready_at"):
+        refresh_progress(slot, record)
     notify(views.terminated(slot, record))
 
 

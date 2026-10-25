@@ -108,7 +108,22 @@ def invoked(monkeypatch):
 @pytest.fixture
 def sent(monkeypatch):
     messages = []
-    monkeypatch.setattr(app.discord_api, "send_message", lambda token, ch, m: messages.append(m))
+
+    def send(token, channel, message):
+        messages.append(message)
+        return {"id": f"msg-{len(messages)}"}
+
+    monkeypatch.setattr(app.discord_api, "send_message", send)
+    monkeypatch.setattr(
+        app.discord_api,
+        "edit_message",
+        lambda token, ch, message_id, m: messages.append(("edit_message", message_id, m)),
+    )
+    monkeypatch.setattr(
+        app.discord_api,
+        "delete_message",
+        lambda token, ch, message_id: messages.append(("delete_message", message_id)),
+    )
     monkeypatch.setattr(
         app.discord_api, "edit_original", lambda a, t, m: messages.append(("edit", m))
     )
@@ -348,8 +363,9 @@ RUNNING = {
 
 
 class FakeController:
-    def __init__(self, already=None, launch_error=False, lock=None):
+    def __init__(self, already=None, launch_error=False, lock=None, runtime=None):
         self.already = already
+        self.runtime_report = runtime
         self.launch_error = launch_error
         self.lock = lock
         self.locked_by = []
@@ -382,6 +398,9 @@ class FakeController:
             raise ctl.AlreadyRunning(self.already or None)
         self.locked_by.append((user, user_id))
         return "v1"
+
+    def runtime(self, slot):
+        return self.runtime_report if slot == "mc" else None
 
     def read_lock(self, slot):
         return (self.lock, "v2") if self.lock else None
@@ -453,7 +472,9 @@ def test_process_start(monkeypatch, sent):
     assert fake.recorded == [("mc", "v1", "i-1")]
     assert fake.locked_by == [("alice", "u-1")]
     assert fake.launched_markets == [None]
-    ((kind, message),) = sent
+    # 通知チャンネルの進捗メッセージと、コマンドへの応答
+    progress, (kind, message) = sent
+    assert "を起動しています" in _text(progress)
     assert kind == "edit"
     assert "m9g.large" in _text(message)
 
@@ -471,7 +492,7 @@ def test_process_start_with_instance_type(monkeypatch, sent):
     app.process_interaction(_command("start", {"slot": "mc", "instance_type": " R8G.2xlarge "}))
     assert fake.checked == [["r8g.2xlarge"]]
     assert fake.launched_types == ["r8g.2xlarge"]
-    assert "今回だけ" in _text(sent[0][1])
+    assert "今回だけ" in _text(sent[-1][1])
 
 
 def test_process_start_rejected_instance_type_does_not_lock(monkeypatch, sent):
@@ -548,13 +569,174 @@ def test_process_unknown_slot(monkeypatch, sent):
     assert "見つかりません" in _text(sent[0][1])
 
 
-def test_process_stop_button(monkeypatch, sent):
-    fake = FakeController()
+def _runtime(**fields):
+    report = {
+        "slot": "mc",
+        "instance_id": "i-1",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "phase": "running",
+        "phase_started_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+        "players": 0,
+        "players_updated_at": datetime.now(timezone.utc).isoformat(),
+        "max_uptime_at": (datetime.now(timezone.utc) + timedelta(hours=11)).isoformat(),
+        "next_checkpoint_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+        "system": {
+            "cpu_percent": 23.5,
+            "mem_used_mb": 6246,
+            "mem_total_mb": 15770,
+            "disk_used_gb": 12.1,
+            "disk_total_gb": 29.4,
+        },
+    }
+    return {**report, **fields}
+
+
+def _progress_event(phase, at):
+    event = _runner_event("RunnerProgress", instance_id="i-1", phase=phase)
+    event["time"] = at.isoformat()
+    return event
+
+
+def test_startup_progress_is_edited_then_replaced_by_ready(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    interaction = _command("start", {"slot": "mc"})
+    interaction["member"]["user"]["id"] = "u-1"
+    app.process_interaction(interaction)
+    record = app.session_store.get("mc", "i-1")
+    assert record["progress_message_id"] == "msg-1"
+    launched = datetime.fromisoformat(record["launched_at"])
+
+    # 届く順が前後しても時刻で並べる
+    app.handler(_progress_event("setup", launched + timedelta(seconds=80)), CONTEXT)
+    app.handler(_progress_event("preparing", launched + timedelta(seconds=60)), CONTEXT)
+    kind, message_id, message = sent[-1]
+    assert (kind, message_id) == ("edit_message", "msg-1")
+    text = _text(message)
+    assert "インスタンスの起動　完了 · 1分" in text
+    assert "Slotの取得　完了 · 20秒" in text
+    assert "setup（OSの準備）　実行中" in text
+    assert "restore（データの展開）　待機" in text
+
+    app.handler(_progress_event("restoring", launched + timedelta(minutes=3)), CONTEXT)
+    app.handler(_progress_event("starting", launched + timedelta(minutes=4)), CONTEXT)
+    ready = _runner_event("RunnerReady", instance_id="i-1")
+    ready["time"] = (launched + timedelta(minutes=6)).isoformat()
+    monkeypatch.setattr(app.ctl, "lock", {"instance_id": "i-1", "requested_by_id": "u-1"})
+    app.handler(ready, CONTEXT)
+    assert sent[-2] == ("delete_message", "msg-1")
+    text = _text(sent[-1])
+    assert "<@u-1>" in text
+    assert (
+        "起動まで 6分（インスタンス 1分 · Slotの取得 20秒 · setup 1分 · restore 1分 · start 2分）"
+        in text
+    )
+
+
+def test_startup_failure_updates_progress(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    app.process_interaction(_command("start", {"slot": "mc"}))
+    launched = datetime.fromisoformat(app.session_store.get("mc", "i-1")["launched_at"])
+    app.handler(_progress_event("restoring", launched + timedelta(minutes=1)), CONTEXT)
+    app.handler(
+        _runner_event(
+            "RunnerError", instance_id="i-1", reason="start_failed", message="restore.sh failed"
+        ),
+        CONTEXT,
+    )
+    edits = [m for m in sent if isinstance(m, tuple) and m[0] == "edit_message"]
+    text = _text(edits[-1][2])
+    assert "起動できませんでした" in text and "restore.sh failed" in text
+    assert "restore（データの展開）　失敗" in text
+
+
+def test_progress_shows_stopped_when_terminated_before_ready(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController())
+    app.process_interaction(_command("start", {"slot": "mc"}))
+    app.handler(
+        {"source": "aws.ec2", "detail": {"instance-id": "i-1", "state": "terminated"}}, CONTEXT
+    )
+    edits = [m for m in sent if isinstance(m, tuple) and m[0] == "edit_message"]
+    assert "起動前に停止しました" in _text(edits[-1][2])
+
+
+def test_status_shows_runtime_report(monkeypatch, sent):
+    now = datetime.now(timezone.utc)
+    runtime = _runtime(
+        players=0,
+        idle_since=(now - timedelta(minutes=5)).isoformat(),
+        idle_stop_at=(now + timedelta(minutes=10)).isoformat(),
+        last_checkpoint_at=(now - timedelta(minutes=20)).isoformat(),
+        last_checkpoint_ok=False,
+    )
+    monkeypatch.setattr(app, "ctl", FakeController(runtime=runtime))
+    app.process_interaction(_command("status", {"slot": "mc"}))
+    text = _text(sent[0][1])
+    assert "**段階**　稼働中" in text
+    assert "**接続**　0人" in text and "から無人" in text and "に停止" in text
+    assert "**最大稼働**" in text
+    assert "（失敗）" in text
+    assert "CPU 23.5% · メモリ 6.1 / 15.4 GB · ディスク 12.1 / 29.4 GB" in text
+    assert "古い報告" not in text
+
+
+def test_status_marks_stale_runtime(monkeypatch, sent):
+    runtime = _runtime(updated_at="2026-10-01T00:00:00+00:00", phase="restoring")
+    monkeypatch.setattr(app, "ctl", FakeController(runtime=runtime))
+    app.process_interaction(_command("status", {"slot": "mc"}))
+    text = _text(sent[0][1])
+    assert "起動中（restore（データの展開））" in text and "古い報告" in text
+
+
+def test_status_of_all_slots_fits_in_one_message(monkeypatch, sent):
+    fake = FakeController(runtime=_runtime(players=12, idle_stop_at=None))
+    fake.list_slots = lambda: ["mc"] * 10
+    monkeypatch.setattr(app, "ctl", fake)
+    app.session_store.create(_session())
+    app.process_interaction(_command("status"))
+    assert len(_text(sent[0][1])) <= 4000
+
+
+def test_list_shows_players(monkeypatch, sent):
+    fake = FakeController(runtime=_runtime(players=3))
+    fake.list_slots = lambda: ["mc"]
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("list"))
+    assert "**mc**　稼働中 · m9g.large Spot · 3人" in _text(sent[0][1])
+
+
+def test_process_stop_button_stops_when_nobody_is_connected(monkeypatch, sent):
+    fake = FakeController(runtime=_runtime(players=0))
     monkeypatch.setattr(app, "ctl", fake)
     interaction = {"type": app.MESSAGE_COMPONENT, "token": "tok", "data": {"custom_id": "stop:mc"}}
     app.handler({"kind": "interaction", "interaction": interaction}, CONTEXT)
     assert fake.stopped == [("i-1", False)]
     assert sent[0][0] == "followup"
+
+
+@pytest.mark.parametrize(
+    ("runtime", "title"),
+    [
+        (_runtime(players=3), "3人が接続中"),
+        (_runtime(players=None), "接続人数が分かりません"),
+        (None, "接続人数が分かりません"),
+        # 古い報告・別のインスタンスの報告は使わない
+        (_runtime(updated_at="2026-10-01T00:00:00+00:00"), "接続人数が分かりません"),
+        (_runtime(instance_id="i-old"), "接続人数が分かりません"),
+    ],
+)
+def test_stop_asks_unless_nobody_is_known_to_be_connected(monkeypatch, sent, runtime, title):
+    fake = FakeController(runtime=runtime)
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("stop", {"slot": "mc"}))
+    assert fake.stopped == []
+    assert title in _text(sent[0][1])
+    assert _custom_ids(sent[0][1]) == ["stop-confirm:mc:i-1"]
+
+    app.process_interaction(_button("stop-confirm:mc:i-1"))
+    assert fake.stopped == [("i-1", False)]
+    app.process_interaction(_button("stop-confirm:mc:i-old"))
+    assert fake.stopped == [("i-1", False)]
+    assert "停止しませんでした" in _text(sent[-1][1])
 
 
 def test_process_stop_not_running(monkeypatch, sent):
@@ -650,7 +832,7 @@ def test_start_succeeds_even_if_prices_fail(monkeypatch, sent):
     monkeypatch.setattr(app.prices, "hourly", fail)
     app.process_interaction(_command("start", {"slot": "mc"}))
     assert app.session_store.get("mc", "i-1")["hourly_usd"] == {}
-    assert "起動しています" in _text(sent[0][1])
+    assert "起動しています" in _text(sent[-1][1])
 
 
 def test_runner_events_update_session(monkeypatch, sent):

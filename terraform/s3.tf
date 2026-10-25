@@ -89,6 +89,20 @@ resource "aws_s3_bucket_lifecycle_configuration" "main" {
       noncurrent_days = 1
     }
   }
+
+  # Runnerの稼働状況の報告。60秒ごとの上書きで生じる古い版を消す
+  rule {
+    id     = "runtime-noncurrent"
+    status = "Enabled"
+
+    filter {
+      prefix = "runtime/"
+    }
+
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+  }
 }
 
 locals {

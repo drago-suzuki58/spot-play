@@ -92,3 +92,19 @@ def test_monitor_stopping_suppresses_actions_until_grace():
 def test_monitor_shutdown_even_if_not_stopping():
     m = _monitor()
     assert m.next_action(1000 + 13 * HOUR, stopping=False) == "shutdown"
+
+
+def test_monitor_schedule():
+    m = _monitor()
+    assert m.schedule() == {
+        "idle_since": None,
+        "idle_stop_at": None,
+        "max_uptime_at": 1000 + 12 * HOUR,
+        "next_checkpoint_at": 1000 + 30 * MIN,
+    }
+    m.observe_players(1000 + 25 * MIN, 0)
+    assert m.next_action(1000 + 30 * MIN, stopping=False) == "checkpoint"
+    schedule = m.schedule()
+    assert schedule["idle_since"] == 1000 + 25 * MIN
+    assert schedule["idle_stop_at"] == 1000 + 40 * MIN
+    assert schedule["next_checkpoint_at"] == 1000 + 60 * MIN

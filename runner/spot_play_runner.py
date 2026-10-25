@@ -24,6 +24,7 @@ import urllib.request
 from pathlib import Path
 from typing import IO
 
+from runtime_report import Reporter, SystemStats, now_iso, wall_time
 from slot_contract import SlotError, load_slot_json
 from traffic import TrafficCounters
 
@@ -34,8 +35,11 @@ RUN_DIR = Path("/run/spot-play")
 STOP_LOCK = RUN_DIR / "stop.lock"  # 停止処理の多重実行を防ぐ
 STATE_LOCK = RUN_DIR / "state.lock"  # checkpointとfinalの書き込みを排他する
 READY_FLAG = RUN_DIR / "ready"  # 起動が完了した
-STOPPING_FLAG = RUN_DIR / "stopping"  # 停止処理を始めた（以後idle判定とcheckpointをしない）
+STOPPING_FLAG = (
+    RUN_DIR / "stopping"
+)  # 停止処理を始めた（以後idle判定とcheckpointをしない）。中身は停止理由
 STOP_RESULT = RUN_DIR / "stop-result"  # stop.shの結果。再試行時に引き継ぐ
+RUNTIME_FILE = RUN_DIR / "runtime.json"  # 報告の書き込み元
 
 GAME_USER = "spotplay"
 EVENT_SOURCE = "spot-play.runner"
@@ -50,6 +54,10 @@ SPOT_DEADLINE_SECONDS = 100  # 中断通知から保存を諦めるまで
 SPOT_STOP_TIMEOUT_SECONDS = 30
 SAVE_FAILED_GRACE_SECONDS = 3600  # 保存失敗後、max_hoursを超えて人間の判断を待つ時間
 UPLOAD_ATTEMPTS = 3
+RUNTIME_INTERVAL_SECONDS = 60
+RUNTIME_PUT_TIMEOUT_SECONDS = 30
+# RunnerProgressイベントを送る起動の段階（readyはRunnerReadyで知らせる）
+PROGRESS_PHASES = ("preparing", "setup", "restoring", "starting")
 SCRIPT_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
 
 log = logging.getLogger("spot-play-runner")
@@ -94,6 +102,17 @@ class Monitor:
                 self.idle_since = now
         else:
             self.idle_since = None
+
+    def schedule(self) -> dict[str, float | None]:
+        """表示用の予定（time.monotonic基準）。無人でなければ idle_stop_at はNone。"""
+        return {
+            "idle_since": self.idle_since,
+            "idle_stop_at": None
+            if self.idle_since is None
+            else self.idle_since + self.idle_seconds,
+            "max_uptime_at": self.started + self.max_seconds,
+            "next_checkpoint_at": self.last_checkpoint + self.checkpoint_seconds,
+        }
 
     def next_action(self, now: float, stopping: bool) -> str | None:
         """ "shutdown" / "max_uptime" / "idle" / "checkpoint" / None を返す。"""
@@ -183,6 +202,14 @@ class Runner:
         self.out_dir = self.cache_dir / "out"
         self.work_dir = WORK_ROOT / self.slot
         self._stop_lock: IO | None = None
+        # 稼働状況の報告。daemon（run）だけが送り、stopコマンドのプロセスでは送らない
+        self.reporter: Reporter | None = None
+        self.system = SystemStats()
+        self.runtime: dict = {"slot": self.slot, "instance_id": self.instance_id}
+        self.players: int | None = None
+        self.players_at: str | None = None
+        self.last_checkpoint_at: str | None = None
+        self.last_checkpoint_ok: bool | None = None
 
     @property
     def state_key(self) -> str:
@@ -197,7 +224,10 @@ class Runner:
         """daemon本体。起動に失敗した場合は保存せずに終了する。"""
         for flag in (READY_FLAG, STOPPING_FLAG, STOP_RESULT):
             flag.unlink(missing_ok=True)
+        self.reporter = Reporter(self.put_runtime)
+        self.reporter.start()
         try:
+            self.enter_phase("preparing")
             self.prepare()
             config = self.slot_config()
             traffic = TrafficCounters(config["ports"])
@@ -205,11 +235,13 @@ class Runner:
             self.start(config["lifecycle"]["start_timeout_minutes"] * 60)
         except Exception as e:
             log.exception("start failed")
+            self.report(phase="start_failed", error=str(e))
             self.stop("start_failed", message=str(e))
             return
 
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         READY_FLAG.touch()
+        self.report(phase="running", phase_started_at=now_iso())
         self.put_event("RunnerReady")
         self.monitor(config, traffic)
 
@@ -232,6 +264,7 @@ class Runner:
 
     def start(self, timeout: float) -> None:
         deadline = time.monotonic() + timeout
+        self.enter_phase("setup")
         if self.run_script("setup.sh", as_root=True) not in (None, 0):
             raise StartError("setup.sh failed")
 
@@ -241,11 +274,13 @@ class Runner:
             if path.is_file():
                 files[key] = str(path)
 
+        self.enter_phase("restoring")
         if self.run_script("restore.sh", extra_env=files, timeout=remaining(deadline)) != 0:
             raise StartError("restore.sh failed")
         for path in files.values():
             os.unlink(path)  # 展開後は不要
 
+        self.enter_phase("starting")
         if self.run_script("start.sh", timeout=remaining(deadline)) != 0:
             raise StartError("start.sh failed")
 
@@ -254,7 +289,9 @@ class Runner:
     def monitor(self, config: dict, traffic: TrafficCounters) -> None:
         # このプロセスが終了するとsystemdがゲームごと止めてしまうため、戻らない
         monitor = Monitor(config["lifecycle"], time.monotonic())
+        has_checkpoint = (self.scripts_dir / "checkpoint.sh").is_file()
         next_players = 0.0
+        next_report = 0.0
         checkpoint_thread: threading.Thread | None = None
         while True:
             try:
@@ -271,7 +308,15 @@ class Runner:
                         traffic.sample()
                     except Exception:
                         log.exception("failed to sample traffic")
-                    monitor.observe_players(now, self.count_players())
+                    self.players = self.count_players()
+                    self.players_at = now_iso()
+                    monitor.observe_players(now, self.players)
+
+                # 別プロセスのstopコマンドが停止を始めたら、すぐに知らせる
+                newly_stopping = stopping and self.runtime.get("phase") != "stopping"
+                if now >= next_report or newly_stopping:
+                    next_report = now + RUNTIME_INTERVAL_SECONDS
+                    self.report_status(monitor, now, stopping, has_checkpoint)
 
                 action = monitor.next_action(now, stopping)
                 if action == "shutdown":
@@ -287,6 +332,25 @@ class Runner:
             except Exception:
                 log.exception("monitor error")
             time.sleep(MONITOR_INTERVAL_SECONDS)
+
+    def report_status(
+        self, monitor: Monitor, now: float, stopping: bool, has_checkpoint: bool
+    ) -> None:
+        wall = time.time()
+        schedule = {k: wall_time(v, now, wall) for k, v in monitor.schedule().items()}
+        if not has_checkpoint:
+            schedule["next_checkpoint_at"] = None
+        fields = {
+            **schedule,
+            "players": self.players,
+            "players_updated_at": self.players_at,
+            "last_checkpoint_at": self.last_checkpoint_at,
+            "last_checkpoint_ok": self.last_checkpoint_ok,
+        }
+        if stopping and self.runtime.get("phase") != "stopping":
+            reason = STOPPING_FLAG.read_text().strip() if STOPPING_FLAG.exists() else ""
+            fields.update(phase="stopping", phase_started_at=now_iso(), stop_reason=reason or None)
+        self.report(**fields)
 
     def spot_interruption_scheduled(self) -> bool:
         try:
@@ -336,6 +400,7 @@ class Runner:
                 "checkpoint.sh", [str(archive)], timeout=CHECKPOINT_TIMEOUT_SECONDS
             )
             if rc != 0 or not archive.is_file():
+                self.checkpoint_done(ok=False)
                 self.put_event("CheckpointFailed", message=f"checkpoint.sh failed (exit {rc})")
                 return
             metadata = {
@@ -345,6 +410,7 @@ class Runner:
                 "instance-id": self.instance_id,
             }
             version_id = self.upload_state(archive, metadata)
+            self.checkpoint_done(ok=version_id is not None)
             if version_id is None:
                 self.put_event("CheckpointFailed", message="upload failed")
             else:
@@ -352,6 +418,11 @@ class Runner:
         finally:
             archive.unlink(missing_ok=True)
             state_lock.close()
+
+    def checkpoint_done(self, ok: bool) -> None:
+        # 監視ループの報告に載せる（checkpointは別スレッドで動く）
+        self.last_checkpoint_at = now_iso()
+        self.last_checkpoint_ok = ok
 
     # --- 停止 ---
 
@@ -373,7 +444,8 @@ class Runner:
             return True
         self._stop_lock = lock
         RUN_DIR.mkdir(parents=True, exist_ok=True)
-        STOPPING_FLAG.touch()
+        STOPPING_FLAG.write_text(reason)
+        self.report(phase="stopping", phase_started_at=now_iso(), stop_reason=reason)
 
         log.info("stopping: reason=%s force=%s", reason, force)
         if reason == "start_failed":
@@ -537,6 +609,32 @@ class Runner:
             return 124
         log.info("%s exited with %d", name, rc)
         return rc
+
+    def report(self, **fields: object) -> None:
+        """稼働状況を更新して送る（書き込みは別スレッド）。stopコマンドのプロセスでは何もしない。"""
+        if self.reporter is None:
+            return
+        self.runtime.update(fields)
+        self.runtime["updated_at"] = now_iso()
+        try:
+            self.runtime["system"] = self.system.sample()
+        except Exception:
+            log.exception("failed to sample system stats")
+        self.reporter.submit(self.runtime)
+
+    def enter_phase(self, phase: str) -> None:
+        self.report(phase=phase, phase_started_at=now_iso())
+        if phase in PROGRESS_PHASES:
+            self.put_event("RunnerProgress", phase=phase)
+
+    def put_runtime(self, report: dict) -> None:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        RUNTIME_FILE.write_text(json.dumps(report))
+        aws(
+            "s3api", "put-object", "--bucket", self.bucket, "--key", f"runtime/{self.slot}.json",
+            "--body", str(RUNTIME_FILE), "--content-type", "application/json",
+            timeout=RUNTIME_PUT_TIMEOUT_SECONDS,
+        )  # fmt: skip
 
     def put_event(self, detail_type: str, **fields: str | None) -> None:
         """Runnerイベントを送る。失敗しても停止処理などは続ける。"""

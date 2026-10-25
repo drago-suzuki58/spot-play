@@ -103,7 +103,10 @@ def hourly_text(value: float) -> str:
 
 
 def duration_text(hours: float) -> str:
-    minutes = int(hours * 60)
+    seconds = int(hours * 3600)
+    if seconds < 60:
+        return f"{seconds}秒"
+    minutes = seconds // 60
     if minutes < 60:
         return f"{minutes}分"
     return f"{minutes // 60}時間{minutes % 60}分"
@@ -179,8 +182,68 @@ def _config_lines(config: dict | None) -> list[str]:
     ]
 
 
+PHASES = {
+    "preparing": "Slotの取得",
+    "setup": "setup（OSの準備）",
+    "restoring": "restore（データの展開）",
+    "starting": "start（ゲームの起動）",
+}
+PHASE_STATES = {
+    **{phase: f"起動中（{label}）" for phase, label in PHASES.items()},
+    "running": "稼働中",
+    "stopping": "停止処理中",
+    "start_failed": "起動失敗",
+}
+
+
+def _t(value: str | None, style: str = "R") -> str:
+    return f"<t:{_when(value)}:{style}>" if value else "?"
+
+
+def _runtime_lines(runtime: dict, config: dict | None) -> list[str]:
+    """Runnerの報告（runtime/<slot>.json）の表示。"""
+    phase = runtime.get("phase", "")
+    state = PHASE_STATES.get(phase, phase)
+    if phase == "stopping" and runtime.get("stop_reason"):
+        state += f"・{REASONS.get(runtime['stop_reason'], runtime['stop_reason'])}"
+    lines = [f"**段階**　{state} · {_t(runtime.get('phase_started_at'))}から"]
+    if phase == "running":
+        players = runtime.get("players")
+        if players is None:
+            lines.append("**接続**　不明（人数が分からない間は無人停止しません）")
+        else:
+            lines.append(f"**接続**　{players}人（{_t(runtime.get('players_updated_at'))}）")
+            if runtime.get("idle_stop_at"):
+                lines.append(
+                    f"**無人停止**　{_t(runtime.get('idle_since'))}から無人 · "
+                    f"{_t(runtime['idle_stop_at'])}に停止"
+                )
+            elif config:
+                lines.append(f"**無人停止**　無人{config['lifecycle']['idle_minutes']:g}分で停止")
+        lines.append(f"**最大稼働**　{_t(runtime.get('max_uptime_at'))}に停止")
+        checkpoint = []
+        if runtime.get("next_checkpoint_at"):
+            checkpoint.append(f"次 {_t(runtime['next_checkpoint_at'])}")
+        if runtime.get("last_checkpoint_at"):
+            result = "" if runtime.get("last_checkpoint_ok") else "（失敗）"
+            checkpoint.append(f"前回 {_t(runtime['last_checkpoint_at'])}{result}")
+        lines.append(f"**checkpoint**　{' · '.join(checkpoint) or 'なし'}")
+    system = runtime.get("system") or {}
+    if system:
+        cpu = system.get("cpu_percent")
+        lines.append(
+            "**負荷**　"
+            + (f"CPU {cpu:g}% · " if cpu is not None else "")
+            + f"メモリ {system['mem_used_mb'] / 1024:.1f} / {system['mem_total_mb'] / 1024:.1f} GB"
+            + f" · ディスク {system['disk_used_gb']:g} / {system['disk_total_gb']:g} GB"
+        )
+    stale = "（古い報告です。Runnerから報告が届いていません）" if runtime.get("stale") else ""
+    lines.append(f"-# {_t(runtime.get('updated_at'))}の報告{stale}")
+    return lines
+
+
 def status_card(status: dict) -> dict:
-    """statusは slot, instance, state に加え、任意で config, session, session_cost。"""
+    """statusは slot, instance, state に加え、任意で config, session, session_cost, runtime。"""
     slot = status["slot"]
     instance = status["instance"]
     session = status.get("session")
@@ -204,6 +267,8 @@ def status_card(status: dict) -> dict:
         hourly = _hourly_total(session) if session else None
         if hourly is not None:
             lines.append(f"**料金**　{hourly_text(hourly)} · ここまで約 {_cost_text(cost)}")
+        if status.get("runtime"):
+            lines += _runtime_lines(status["runtime"], status.get("config"))
         color = GREEN if state == "running" else BLUE
         actions = row(
             button("停止", f"stop:{slot}", DANGER), button("状態を更新", f"status:{slot}")
@@ -229,7 +294,7 @@ def status_card(status: dict) -> dict:
 
 
 # 1メッセージの文字数（合計4000）に収まるよう、まとめて表示する件数を絞る
-STATUS_LIMIT = 5
+STATUS_LIMIT = 4
 
 
 def status_message(statuses: list[dict], total: int | None = None) -> dict:
@@ -272,6 +337,12 @@ def slot_list(entries: list[dict], total: int) -> dict:
         head = ["稼働中" if running else "停止中"]
         if instance:
             head.append(f"{instance['InstanceType']} {_market(instance)}")
+            runtime = entry.get("runtime")
+            if runtime and not runtime.get("stale"):
+                if runtime.get("phase") != "running":
+                    head.append(PHASE_STATES.get(runtime.get("phase"), ""))
+                elif runtime.get("players") is not None:
+                    head.append(f"{runtime['players']}人")
             if session:
                 head.append(duration_text(session_hours(session)))
                 head.append(f"ここまで約 {_cost_text(entry.get('session_cost'))}")
@@ -359,9 +430,27 @@ def confirm_force_stop(slot: str, instance_id: str) -> dict:
     )
 
 
-def force_stop_target_gone(slot: str) -> dict:
+def stop_target_gone(slot: str) -> dict:
     return notice(
         GRAY, f"{slot} は停止しませんでした", "確認したインスタンスはもう稼働していません。"
+    )
+
+
+def confirm_stop(slot: str, instance_id: str, players: int | None) -> dict:
+    """接続中、または接続人数が分からないときの停止の確認。対象のIDをボタンに含める。"""
+    title = (
+        f"{slot} の接続人数が分かりません。停止しますか？"
+        if players is None
+        else f"{slot} には{players}人が接続中です。停止しますか？"
+    )
+    return message(
+        card(
+            ORANGE,
+            title,
+            "保存してから停止します。",
+            separator(),
+            row(button("停止する", f"stop-confirm:{slot}:{instance_id}", DANGER)),
+        )
     )
 
 
@@ -533,10 +622,83 @@ def restoring(slot: str) -> dict:
 # --- 通知 ---
 
 
-def ready(slot: str, dns: str, requested_by_id: str | None = None) -> dict:
+def _phase_times(record: dict) -> list[tuple[str, datetime]]:
+    """起動の段階と開始時刻。イベントは順不同に届くため時刻で並べ、重複は最初のものを使う。"""
+    seen = {}
+    for entry in record.get("phases") or []:
+        if entry.get("phase") in PHASES and entry["phase"] not in seen:
+            seen[entry["phase"]] = datetime.fromisoformat(entry["at"])
+    return sorted(seen.items(), key=lambda item: item[1])
+
+
+def _seconds_text(start: datetime, end: datetime) -> str:
+    return duration_text(max((end - start).total_seconds(), 0) / 3600)
+
+
+def startup_breakdown(record: dict) -> str | None:
+    """「起動まで 6分（インスタンス 1分 · Slotの取得 20秒 · …）」"""
+    if not record.get("ready_at"):
+        return None
+    launched = datetime.fromisoformat(record["launched_at"])
+    ready_at = datetime.fromisoformat(record["ready_at"])
+    phases = _phase_times(record)
+    total = f"起動まで {_seconds_text(launched, ready_at)}"
+    if not phases:
+        return total
+    parts = [f"インスタンス {_seconds_text(launched, phases[0][1])}"]
+    for i, (phase, started) in enumerate(phases):
+        end = phases[i + 1][1] if i + 1 < len(phases) else ready_at
+        parts.append(f"{PHASES[phase].split('（')[0]} {_seconds_text(started, end)}")
+    return f"{total}（{' · '.join(parts)}）"
+
+
+def progress(slot: str, record: dict) -> dict:
+    """起動の進捗。RunnerProgressのたびに編集する。"""
+    launched = datetime.fromisoformat(record["launched_at"])
+    phases = _phase_times(record)
+    starts = dict(phases)
+    failed = record.get("start_error") is not None
+    stopped = bool(record.get("terminated_at"))
+    lines = []
+    if phases:
+        lines.append(f"インスタンスの起動　完了 · {_seconds_text(launched, phases[0][1])}")
+    else:
+        lines.append(f"インスタンスの起動　実行中 · <t:{int(launched.timestamp())}:R>から")
+    for phase, label in PHASES.items():
+        if phase not in starts:
+            lines.append(f"{label}　待機")
+            continue
+        later = [at for _, at in phases if at > starts[phase]]
+        if later:
+            lines.append(f"{label}　完了 · {_seconds_text(starts[phase], min(later))}")
+        elif failed or stopped:
+            lines.append(f"{label}　失敗")
+        else:
+            lines.append(f"{label}　実行中 · <t:{int(starts[phase].timestamp())}:R>から")
+    market = MARKETS.get(record.get("market"), "")
+    lines.append(
+        f"-# {record.get('requested_by', '?')} が起動 · {record['instance_type']} {market}"
+    )
+    if failed:
+        title, color = f"{slot} を起動できませんでした", RED
+        if record["start_error"]:
+            lines.insert(0, f"`{record['start_error']}`")
+    elif stopped:
+        title, color = f"{slot} は起動前に停止しました", GRAY
+    else:
+        title, color = f"{slot} を起動しています", BLUE
+    return notice(color, title, "\n".join(lines))
+
+
+def ready(
+    slot: str, dns: str, requested_by_id: str | None = None, record: dict | None = None
+) -> dict:
     body = f"**接続先**　`{dns}`"
     if requested_by_id:
         body += f"\n<@{requested_by_id}> 起動が完了しました。"
+    breakdown = startup_breakdown(record) if record else None
+    if breakdown:
+        body += f"\n-# {breakdown}"
     result = message(
         card(
             GREEN,

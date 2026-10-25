@@ -620,6 +620,17 @@ class Controller:
             **head.get("Metadata", {}),
         }
 
+    def runtime(self, slot: str) -> dict | None:
+        """Runnerの稼働状況の報告（runtime/<slot>.json）。古いものも含めてそのまま返す。"""
+        validate_slot_name(slot)
+        try:
+            response = self.s3.get_object(Bucket=self.bucket, Key=f"runtime/{slot}.json")
+        except ClientError as e:
+            if _error_code(e) in NOT_FOUND:
+                return None
+            raise
+        return json.loads(response["Body"].read())
+
     def status(self, slot: str) -> dict:
         return {
             "slot": slot,

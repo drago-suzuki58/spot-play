@@ -20,7 +20,7 @@
 - daemon（`run`）は終了するとsystemdがゲームごと止めるため、監視ループから戻らない。
 - stateの書き込み（checkpointとfinal）は `state.lock` で排他する。判定ロジックは `Monitor` に置き、pytestで検証する。
 - trafficのnftables操作はrootのRunnerだけが行う。ゲームユーザーにはnft・sudoの権限を与えず、観測失敗・古い観測を無人判定に使わない。
-- 確認: `uv run pytest`、`uvx --python 3.9 --with pytest pytest -p no:cacheprovider tests/test_runner.py tests/test_sp_probe.py`、`uv run ruff check .`
+- 確認: `uv run pytest`、`uvx --python 3.9 --with pytest pytest -p no:cacheprovider tests/test_runner.py tests/test_sp_probe.py tests/test_runtime_report.py`、`uv run ruff check .`
 
 ## Lambda
 

@@ -45,6 +45,13 @@ data "aws_iam_policy_document" "runner" {
     resources = ["${aws_s3_bucket.main.arn}/slots/*/state.tar.zst"]
   }
 
+  # 稼働状況の報告（discord Lambdaが状態表示に使う）
+  statement {
+    sid       = "WriteRuntimeReport"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.main.arn}/runtime/*.json"]
+  }
+
   statement {
     sid       = "PutRunnerEvents"
     actions   = ["events:PutEvents"]
