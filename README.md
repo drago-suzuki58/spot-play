@@ -2,7 +2,7 @@
 
 必要なときだけEC2 Spot上にゲームサーバーを起動し、停止時にワールドなどの状態をS3へ保存する、自分用のオンデマンドゲームサーバー基盤です。
 
-Discordのスラッシュコマンドでゲームサーバーを起動・停止・状態確認でき、起動完了や停止・保存の結果はDiscordに通知されます。
+Discordのスラッシュコマンドで、ゲームサーバーの起動・停止、状態・料金・稼働記録の確認、バックアップと復元ができます。起動の進捗や停止・保存の結果はDiscordに通知されます。
 
 ## 仕組み
 
@@ -18,11 +18,23 @@ Discordのスラッシュコマンドでゲームサーバーを起動・停止�
 | 状況 | 動作 |
 | --- | --- |
 | 接続人数0人が `idle_minutes`（既定15分）続いた | 停止・保存する。人数は `players.sh` で取得し、スクリプトがない・人数が不明な場合は判定しない |
-| 起動から `max_hours`（既定12時間）経過した | 停止・保存する |
+| 起動の完了から `max_hours`（既定12時間）経過した | 停止・保存する |
 | 稼働中、`checkpoint_minutes`（既定30分）ごと | `checkpoint.sh` があれば稼働したままstateを保存する |
 | Spot中断の通知を受けた | 約100秒以内に停止・保存を試みる。間に合わなければ直前のcheckpointが残る |
 | 起動（restore・start）に失敗した | stateを上書きせずに終了する |
 | 保存に失敗した | 終了せず待機する。再度stopすると保存をやり直す。`max_hours` から1時間経つと保存せずに終了する |
+
+### S3の構成
+
+| 場所 | 内容 | 書き込む主体 |
+| --- | --- | --- |
+| `slots/<slot>/` | `slot.json`・`slot.env`・`scripts/`・`base.tar.zst`（人間が配置）、`state.tar.zst`（保存されたワールドなど）、`lock`（起動中・復元中だけ存在） | 人間、Runner（state）、discord Lambda（lock、`/spot config`、`/spot restore`） |
+| `backups/<slot>/<name>/state.tar.zst` | 名前付きバックアップ。自動削除しない | discord Lambda |
+| `sessions/<slot>/` | 稼働ごとの記録（起動者・時刻・料金など）。自動削除しない | discord Lambda |
+| `runtime/<slot>.json` | 稼働中のRunnerからの報告 | Runner |
+| `runner/` | Runnerのコード | Terraform |
+
+バケットはVersioningを有効にしています。`slots/` の過去の版は、非現行になってから7日を過ぎ、かつより新しい過去の版が5つを超えたものから削除されます。`sessions/` と `runtime/` の過去の版は1日で削除されます。
 
 ### DNS
 
@@ -55,7 +67,9 @@ Discordのスラッシュコマンドでゲームサーバーを起動・停止�
    aws ssm put-parameter --type SecureString --name /spot-play/discord/public_key --value '<public key>'
    ```
 
-3. `.env.example` を `.env` にコピーし、各値を設定します。`TF_VAR_discord_operator_role_id` を空にするとサーバーの全員が操作でき、ロールIDを設定するとそのロールを持つ人だけが操作できます。
+3. `.env.example` を `.env` にコピーし、各値を設定します。
+   - `TF_VAR_discord_operator_role_id` を空にするとサーバーの全員が操作でき、ロールIDを設定するとそのロールを持つ人だけが操作できます。
+   - `TF_VAR_instance_type_max_vcpus` / `TF_VAR_instance_type_max_memory_gib` は、Discordから指定できるインスタンスタイプの上限です（省略時は 8 vCPU / 64 GiB）。
 4. Terraformを適用します。
 
    ```bash
@@ -65,7 +79,7 @@ Discordのスラッシュコマンドでゲームサーバーを起動・停止�
    AWS_PROFILE=<admin-profile> terraform apply
    ```
 
-S3バケット `spot-play-<account_id>`、RunnerのIAMロール、Launch Template、S3 Gateway Endpoint、discord Lambda、ec2-dns-sync Lambdaなどが作られます。
+   S3バケット `spot-play-<account_id>`、RunnerのIAMロール、Launch Template、S3 Gateway Endpoint、discord Lambda、ec2-dns-sync Lambdaなどが作られます。
 
 5. スラッシュコマンドとInteractions Endpoint URLをDiscordに登録します。コマンドの定義を変えたときも再実行します。
 
@@ -120,44 +134,73 @@ MINECRAFT_EULA=true bash examples/minecraft-java/make-neoforge-base.sh base.tar.
 
 | コマンド | 動作 |
 | --- | --- |
-| `/spot start <slot> [market] [instance_type]` | 起動する。通知チャンネルに起動の進捗（インスタンスの起動、Slotの取得、setup・restore・startの各段階）を表示し、接続できるようになると、起動した人をメンションして各段階の所要時間と［停止］［状態］ボタン付きで通知する。起動済みなら接続先と状態を返す。`market:オンデマンド` ならSpotを試さずオンデマンドで起動する。`instance_type` を指定すると、`slot.json` を変えずにその回だけそのタイプで起動する |
-| `/spot stop <slot> [force]` | 保存してから停止する。接続中の人がいる、または接続人数が分からないときは確認ボタンを表示する（通知の［停止］ボタンも同じ）。`force:true` なら確認ボタンを表示し、押すと保存せずに停止する |
-| `/spot status [slot]` | 状態を表示する。稼働中ならタイプ・購入方法・AZ・接続先とIP・起動者・時間単価・ここまでの料金と、Runnerの報告（段階、接続人数、無人停止・最大稼働時間で止まる時刻、checkpoint、CPU・メモリ・ディスク）、停止中なら前回の稼働。あわせて最終保存と `slot.json` の設定（候補タイプ、ディスク、ポート、自動停止）を表示する。slotを省略すると先頭の4件 |
-| `/spot list` | Slotの一覧を表示する。稼働中ならタイプ・接続人数（起動中なら段階）・経過時間・ここまでの料金、停止中なら次に使うタイプと前回の稼働。接続先・最終保存・stateのサイズ・今月の料金も表示し、停止中のSlotには［起動］ボタンを付ける |
-| `/spot history <slot>` | 直近10回の稼働（日時、時間、タイプ、起動者、停止理由、料金）を表示する |
-| `/spot cost [month]` | 月（`YYYY-MM`、UTC。省略時は今月）のSlotごとの料金・回数・稼働時間と合計を表示する |
-| `/spot backup <slot> [name] [note]` | S3上の保存済みstateを名前付きでコピーする。稼働中でも実行可 |
-| `/spot backups <slot>` | 名前付きバックアップとstateの世代を表示する。停止中なら選択メニューから復元元を選べる |
-| `/spot restore <slot> <backup>` | 停止中のSlotのstateを、名前付きバックアップまたはstateの世代で置き換える。確認ボタンを表示し、今のstateは自動でバックアップする |
-| `/spot config <slot> <instance_types>` | S3上の `slot.json` の `instance_types` をカンマ区切りの指定（8個まで、優先順）に書き換える。次回の起動から反映 |
+| `/spot start <slot> [market] [instance_type]` | 起動する |
+| `/spot stop <slot> [force]` | 保存してから停止する。`force:true` なら保存せずに停止する |
+| `/spot status [slot]` | 状態を詳しく表示する。slotを省略すると先頭の4件 |
+| `/spot list` | Slotの一覧と要約を表示する |
+| `/spot history <slot>` | 直近10回の稼働を表示する |
+| `/spot cost [month]` | 月（`YYYY-MM`、UTC。省略時は今月）のSlotごとの料金を表示する |
+| `/spot backup <slot> [name] [note]` | 保存済みのstateを名前付きでコピーする。稼働中でも実行可 |
+| `/spot backups <slot>` | 名前付きバックアップとstateの世代を表示する |
+| `/spot restore <slot> <backup>` | 停止中のSlotのstateをバックアップから戻す |
+| `/spot config <slot> <instance_types>` | `slot.json` の `instance_types` を書き換える |
 
-Slot名の入力候補には稼働中・停止中を併記します。`market:オンデマンド` は `slot.json` の `allow_on_demand_fallback` の設定によらず使えます（この設定はSpotが取れなかったときの自動切り替えだけを決めます）。
+操作できるのは設定したDiscordサーバーの中だけで、DMや他のサーバーからの操作は受け付けません。Slot名の入力候補には稼働中・停止中を併記します。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
+
+### 起動
+
+- 通知チャンネルに起動の進捗（インスタンスの起動、Slotの取得、setup・restore・startの各段階）を表示し、段階が進むたびに更新します。
+- 接続できるようになると、進捗の表示を消して、起動した人をメンションした通知を送ります。通知には接続先、各段階の所要時間、［停止］［状態］ボタンが付きます。起動に失敗した場合は、進捗の表示にエラーを出します。
+- 起動済みのSlotを起動しようとすると、接続先と状態を返します。
+- `market:オンデマンド` を指定すると、Spotを試さずにオンデマンドで起動します。`slot.json` の `allow_on_demand_fallback` の設定によらず使えます（この設定は、Spotが取れなかったときの自動切り替えだけを決めます）。
+- `instance_type` を指定すると、`slot.json` を変えずに、その回だけそのタイプで起動します（後述）。
+
+### 停止
+
+- 接続中の人がいる、または接続人数が分からないときは、確認ボタンを表示します。0人と分かっていれば、すぐに停止します。通知の［停止］ボタンも同じです。
+- `force:true` は、確認ボタンを押すと保存せずに停止します。前回の保存以降の進行は失われます。
+- 確認ボタンには確認したときのインスタンスが記録されており、押すまでの間にインスタンスが入れ替わっていれば停止しません。
 
 ### インスタンスタイプの指定
 
-`/spot start` の `instance_type` と `/spot config` で指定できるのは、次の条件を満たすタイプだけです。
+`/spot start` の `instance_type` と `/spot config` で指定できるのは、次の条件を満たすタイプだけです。入力候補には、条件を満たすタイプがvCPU・メモリと現在のSpot単価（AZの最安値）付きで表示されます。
 
-- vCPUとメモリが `.env` の上限以内（`TF_VAR_instance_type_max_vcpus` / `TF_VAR_instance_type_max_memory_gib`、既定 8 vCPU / 64 GiB）
+- vCPUとメモリが `.env` の上限以内
 - GPU・FPGAなどのアクセラレータを持たない
 - Slotの現在のアーキテクチャ（arm64 / x86_64）と同じ。baseがアーキテクチャに依存しうるため、アーキテクチャを変えるときは人間がbaseと `slot.json` を作り直してください
 
 `instance_type` を指定した起動では、そのタイプだけを3つのAZで試します。取れなくても `slot.json` のタイプには切り替えません。
 
-`/spot config` は `instance_types` 以外のフィールドを変えずに、`slot.json` をインデント2のJSONとして書き戻します。手書きの書式は保持しません。S3上の `slot.json` が正となるため、手元のファイルからアップロードし直す前に `aws s3 cp s3://<bucket>/slots/<slot>/slot.json .` で取得し直してください。以前の版はS3 Versioningで残ります（少なくとも7日間。7日を過ぎても新しい5世代は残ります）。
+`/spot config` はカンマ区切りで8個まで、優先順に指定します。次回の起動から反映されます。`instance_types` 以外のフィールドは変えずに、`slot.json` をインデント2のJSONとして書き戻すため、手書きの書式は保持しません。S3上の `slot.json` が正となるので、手元のファイルからアップロードし直す前に `aws s3 cp s3://<bucket>/slots/<slot>/slot.json .` で取得し直してください。
 
-インスタンスタイプの入力候補には、vCPU・メモリと現在のSpot単価（AZの最安値）を表示します。
+### 状態の確認
+
+`/spot status` は次の内容を表示します。
+
+- 稼働中: タイプ・購入方法・AZ、接続先とIPアドレス、起動者、時間単価とここまでの料金、Runnerからの報告（後述）
+- 停止中: 前回の稼働（日時、時間、タイプ、料金、停止理由）
+- 共通: 最終保存（時刻、種類、サイズ）、`slot.json` の設定（候補タイプ、オンデマンドへの切り替え、ディスク、ポート、自動停止の設定）
+
+`/spot list` は、Slotごとに次の要約を表示し、停止中のSlotには［起動］ボタンを付けます。
+
+- 稼働中: タイプ・購入方法、接続人数（起動中なら段階）、経過時間、ここまでの料金
+- 停止中: 次に使うタイプ、前回の稼働の時間と料金
+- 共通: 接続先、最終保存、stateのサイズ、今月の料金
 
 ### Runnerからの報告
 
-Runnerは起動の各段階の切り替わりと、稼働中は60秒ごとに `runtime/<slot>.json` へ稼働状況を書き込みます。内容は段階、接続人数、無人停止・最大稼働時間・次のcheckpointの予定、前回のcheckpointの結果、OS全体のCPU・メモリ・ルートディスクの使用量です。ゲーム内部の値（JVMヒープなど）は含みません。最大稼働時間は、起動の完了（接続できる状態になった時点）から数えます。
+Runnerは起動の各段階の切り替わりと、稼働中は60秒ごとに `runtime/<slot>.json` へ稼働状況を書き込みます。`/spot status` に表示するのは次の内容です。
 
-discord Lambdaは、稼働中のインスタンスの報告だけを表示します。3分以上更新されていない報告は「古い報告」と表示し、停止の確認の判断には使いません。接続人数は `players.sh` の結果で、`players.sh` がないSlotでは常に「不明」です。
+- 段階（起動中の各段階、稼働中、停止処理中と停止理由）
+- 接続人数（`players.sh` の結果。`players.sh` がないSlotでは常に「不明」）
+- 無人停止・最大稼働時間で止まる時刻、次のcheckpointの予定と前回の結果
+- OS全体のCPU・メモリ・ルートディスクの使用量。ゲーム内部の値（JVMヒープなど）は含みません
 
-起動の段階ごとに、Runnerは `RunnerProgress` イベントを送ります。discord Lambdaはこれを受けて通知チャンネルの進捗メッセージを編集し、接続できるようになったらそのメッセージを消して、メンション付きの通知を新しく送ります（編集ではメンションの通知が届かないため）。
+最大稼働時間は、起動の完了（接続できる状態になった時点）から数えます。discord Lambdaは稼働中のインスタンスの報告だけを使い、3分以上更新されていない報告は「古い報告」と表示して、停止の確認の判断には使いません。
 
 ### 稼働記録と料金
 
-`/spot start` で起動するたびに、discord Lambdaが `sessions/<slot>/<起動時刻UTC>-<instance_id>.json` に稼働記録を作り、Runnerイベントと終了イベントで更新します。記録は自動削除しません。終了時に料金を確定し、停止の通知に内訳を添えます。
+`/spot start` で起動するたびに、`sessions/<slot>/<起動時刻UTC>-<instance_id>.json` に稼働記録を作り、Runnerイベントと終了イベントで更新します。終了時に料金を確定し、停止の通知に内訳を添えます。`/spot history` と `/spot cost` はこの記録を集計します。
 
 料金はUSDの概算です。
 
@@ -167,22 +210,27 @@ discord Lambdaは、稼働中のインスタンスの報告だけを表示しま
 - 月はAWSの請求と同じくUTCで区切り、月をまたぐ稼働は起動した月に数えます
 - 記録より前の稼働や、終了を記録できなかった稼働（Lambdaの障害など）は「料金不明」と表示し、合計に含めません
 
-DMや他のサーバーからの操作は受け付けません。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
-
 ### バックアップと復元
 
-バックアップ先は `backups/<slot>/<name>/state.tar.zst` です。名前は小文字の英数字とハイフンのみで、省略すると日本時間の日時（例: `20261025-153000`）になります。同名への上書きは拒否します。`note` に書いたメモ（100文字まで）は `note` としてパーセントエンコードで保存します。元のstateのメタデータ（`kind` などRunnerが付けるもの）に加えて、元の保存時刻と版を `source-saved-at` / `source-version-id` に残します。実行時のプレイ状況を新たに保存する操作ではなく、最新のcheckpointまたは停止時のstateのコピーです。上限は5GiB、自動削除はありません。
+`/spot backup` は、最新のcheckpointまたは停止時のstateを `backups/<slot>/<name>/state.tar.zst` にコピーします。実行時のプレイ状況を新たに保存する操作ではありません。
 
-`/spot backups <slot>` は、名前付きバックアップ（新しい順に15件）とstateの世代（S3 Versioningの版、新しい順に10件）を表示します。停止中なら、選択メニューから復元元を選べます。`source-saved-at` のない以前のバックアップは、作成時刻を表示します。
+- 名前は小文字の英数字とハイフンのみです。省略すると日本時間の日時（例: `20261025-153000`）になります。同名への上書きは拒否します
+- `note` のメモ（100文字まで）は、メタデータ `note` にパーセントエンコードして保存します
+- 元のstateのメタデータ（`kind` などRunnerが付けるもの）に加えて、元の保存時刻と版を `source-saved-at` / `source-version-id` に残します
+- 上限は5GiBです
 
-`/spot restore <slot> <backup>`（または一覧の選択メニュー）は、確認ボタンを押すと次の順に復元します。
+`/spot backups` は、名前付きバックアップ（新しい順に15件）とstateの世代（S3 Versioningの版、新しい順に10件）を表示します。停止中なら、選択メニューから復元元を選べます。`source-saved-at` のない古いバックアップは、作成時刻を表示します。
+
+`/spot restore`（または一覧の選択メニュー）は、確認ボタンを押すと次の順に復元します。
 
 1. lockを作り、復元の間は起動できないようにします。稼働中・起動処理中なら復元しません
 2. 今のstateを `pre-restore-<日本時間の日時>` という名前でバックアップします
 3. 復元元の版を固定して、`slots/<slot>/state.tar.zst` にコピーします。手順2で読んだ版から変わっていれば中止します
 4. lockを消します。次回の起動から、復元したstateで始まります
 
-復元したstateには、復元元のメタデータに加えて `restored-from`（`backup:<name>` / `version:<VersionId>`）を付けます。5GiBを超えるstateは、次のように手動で復元してください。Slotを正常に停止し、EC2の終了とlockの解放まで確認してから行い、作業中は他の人が起動しないようにします。
+復元したstateには、復元元のメタデータに加えて `restored-from`（`backup:<name>` / `version:<VersionId>`）を付けます。
+
+5GiBを超えるstateは、次のように手動で復元してください。Slotを正常に停止し、EC2の終了とlockの解放まで確認してから行い、作業中は他の人が起動しないようにします。
 
 ```bash
 B=$(terraform -chdir=terraform output -raw bucket)
@@ -223,4 +271,6 @@ aws fis start-experiment --experiment-template-id "$(terraform -chdir=terraform 
 ```bash
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
+# RunnerはAL2023標準のPython 3.9で動くため、Runner関連のテストは3.9でも通す
+uvx --python 3.9 --with pytest pytest -p no:cacheprovider tests/test_runner.py tests/test_sp_probe.py tests/test_runtime_report.py
 ```
