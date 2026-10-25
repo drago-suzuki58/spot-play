@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timedelta, timezone
 
 import boto3
 import discord_api
@@ -145,16 +146,28 @@ def _subcommand(interaction: dict) -> tuple[str, dict]:
 def autocomplete(interaction: dict) -> list[dict]:
     _, options = _subcommand(interaction)
     typed = str(options.get("slot", {}).get("value", "")).lower()
-    slots = [s for s in ctl.list_slots() if typed in s]
-    return [{"name": s, "value": s} for s in slots[:25]]
+    slots = [s for s in ctl.list_slots() if typed in s][:25]
+    try:
+        alive = ctl.alive_slots()
+    except Exception:
+        # 状態が取れなくても候補は返す
+        logger.exception("failed to get slot states for autocomplete")
+        return [{"name": s, "value": s} for s in slots]
+    return [
+        {"name": f"{s}（{views.STATES.get(alive.get(s), '停止中')}）", "value": s} for s in slots
+    ]
 
 
 # --- 非同期処理 ---
 
+JST = timezone(timedelta(hours=9), "JST")
 
-def _user(interaction: dict) -> str:
+
+def _user(interaction: dict) -> dict:
+    """操作した人のIDと表示名。"""
     user = (interaction.get("member") or {}).get("user") or interaction.get("user") or {}
-    return user.get("global_name") or user.get("username") or "unknown"
+    name = user.get("global_name") or user.get("username") or "unknown"
+    return {"id": user.get("id"), "name": name}
 
 
 def process_interaction(interaction: dict) -> None:
@@ -165,8 +178,10 @@ def process_interaction(interaction: dict) -> None:
         name, options = _subcommand(interaction)
         values = {k: o.get("value") for k, o in options.items()}
     else:
-        name, _, slot = interaction["data"]["custom_id"].partition(":")
-        values = {"slot": slot}
+        # custom_idは "<操作>:<slot>" または "<操作>:<slot>:<instance_id>"
+        name, _, rest = interaction["data"]["custom_id"].partition(":")
+        slot, _, instance_id = rest.partition(":")
+        values = {"slot": slot, "instance_id": instance_id}
 
     try:
         reply = run_command(name, values, _user(interaction))
@@ -183,13 +198,17 @@ def process_interaction(interaction: dict) -> None:
         discord_api.followup(APPLICATION_ID, token, reply)
 
 
-def run_command(name: str, options: dict, user: str) -> dict:
+def run_command(name: str, options: dict, user: dict) -> dict:
     """コマンドを実行し、Discordに返すメッセージを作る。"""
     try:
         if name == "start":
-            return start(options["slot"], user)
+            return start(options["slot"], user, options.get("market"))
         if name == "stop":
-            return stop(options["slot"], bool(options.get("force")), user)
+            if options.get("force"):
+                return confirm_force_stop(options["slot"])
+            return stop(options["slot"], user)
+        if name == "force-stop":
+            return force_stop(options["slot"], options["instance_id"], user)
         if name == "status":
             slot = options.get("slot")
             slots = [slot] if slot else ctl.list_slots()
@@ -198,10 +217,13 @@ def run_command(name: str, options: dict, user: str) -> dict:
             return views.status_message([ctl.status(s) for s in slots])
         if name == "list":
             slots = ctl.list_slots()
-            return views.slot_list([(s, ctl.running_instance(s) is not None) for s in slots])
+            entries = [slot_entry(s) for s in slots[: views.LIST_LIMIT]]
+            return views.slot_list(entries, len(slots))
         if name == "backup":
-            slot, backup_name = options["slot"], options["name"]
-            return views.backup_saved(slot, backup_name, ctl.backup(slot, backup_name))
+            slot = options["slot"]
+            backup_name = options.get("name") or datetime.now(JST).strftime("%Y%m%d-%H%M%S")
+            note = (options.get("note") or "").strip() or None
+            return views.backup_saved(slot, backup_name, ctl.backup(slot, backup_name, note))
     except SlotNotFound as e:
         return views.error("Slotが見つかりません", f"`{e}`")
     except SlotError as e:
@@ -211,15 +233,31 @@ def run_command(name: str, options: dict, user: str) -> dict:
     return views.error("未対応のコマンドです", f"`{name}`")
 
 
-def start(slot: str, user: str) -> dict:
+def slot_entry(slot: str) -> dict:
+    """一覧の1行分。slot.jsonが壊れていても他の項目は表示する。"""
+    try:
+        dns = ctl.load_slot(slot)["dns"]
+    except (SlotNotFound, SlotError):
+        dns = None
+    return {
+        "slot": slot,
+        "running": ctl.running_instance(slot) is not None,
+        "dns": dns,
+        "state": ctl.last_state(slot),
+    }
+
+
+def start(slot: str, user: dict, market: str | None = None) -> dict:
     config = ctl.load_slot(slot)
     try:
-        lock_version = ctl.acquire_lock(slot, user)
+        lock_version = ctl.acquire_lock(slot, user["name"], user["id"])
     except AlreadyRunning as e:
-        return views.already_running(slot, e.instance_id)
+        if e.instance_id:
+            return views.already_running(ctl.status(slot))
+        return views.launch_in_progress(slot)
     try:
         security_group_id = ctl.sync_security_group(slot, config["ports"])
-        launched = ctl.launch(slot, config, security_group_id)
+        launched = ctl.launch(slot, config, security_group_id, market)
     except LaunchError as e:
         ctl.delete_lock_version(slot, lock_version)
         logger.error("launch failed: %s", e)
@@ -230,16 +268,34 @@ def start(slot: str, user: str) -> dict:
         ctl.delete_lock_version(slot, lock_version)
         raise
     ctl.record_instance(slot, lock_version, launched["instance_id"])
-    return views.starting(slot, launched, user)
+    return views.starting(slot, launched, user["name"])
 
 
-def stop(slot: str, force: bool, user: str) -> dict:
+def stop(slot: str, user: dict) -> dict:
     ctl.load_slot(slot)  # 存在確認
     instance = ctl.running_instance(slot)
     if instance is None:
         return views.not_running(slot)
-    ctl.request_stop(instance["InstanceId"], force)
-    return views.stopping(slot, force, user)
+    ctl.request_stop(instance["InstanceId"], False)
+    return views.stopping(slot, False, user["name"])
+
+
+def confirm_force_stop(slot: str) -> dict:
+    """保存しない停止は、すぐに実行せず確認ボタンを返す。"""
+    ctl.load_slot(slot)  # 存在確認
+    instance = ctl.running_instance(slot)
+    if instance is None:
+        return views.not_running(slot)
+    return views.confirm_force_stop(slot, instance["InstanceId"])
+
+
+def force_stop(slot: str, instance_id: str, user: dict) -> dict:
+    ctl.load_slot(slot)  # 存在確認
+    instance = ctl.running_instance(slot)
+    if instance is None or instance["InstanceId"] != instance_id:
+        return views.force_stop_target_gone(slot)
+    ctl.request_stop(instance_id, True)
+    return views.stopping(slot, True, user["name"])
 
 
 # --- EventBridge ---
@@ -247,6 +303,19 @@ def stop(slot: str, force: bool, user: str) -> dict:
 
 def notify(message: dict) -> None:
     discord_api.send_message(secret(BOT_TOKEN_PARAMETER), NOTIFY_CHANNEL_ID, message)
+
+
+def requested_by_id(slot: str, instance_id: str | None) -> str | None:
+    """このインスタンスを起動した人のDiscordユーザーID。分からなければNone。"""
+    try:
+        current = ctl.read_lock(slot)
+    except Exception:
+        # メンションできなくても通知は送る
+        logger.exception("failed to read lock for mention")
+        return None
+    if current is None or not instance_id or current[0].get("instance_id") != instance_id:
+        return None
+    return current[0].get("requested_by_id")
 
 
 def handle_runner_event(event: dict) -> None:
@@ -259,7 +328,7 @@ def handle_runner_event(event: dict) -> None:
             dns = ctl.load_slot(slot)["dns"]
         except (SlotNotFound, SlotError):
             dns = "?"
-        notify(views.ready(slot, dns))
+        notify(views.ready(slot, dns, requested_by_id(slot, detail.get("instance_id"))))
     elif detail_type == "RunnerStopping":
         notify(views.runner_stopping(slot, detail.get("reason", "")))
     elif detail_type == "StateSaved":

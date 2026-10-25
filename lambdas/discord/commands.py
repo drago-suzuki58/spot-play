@@ -1,5 +1,8 @@
 """スラッシュコマンドの定義。tools/discord-setup.py がDiscordへ登録する。"""
 
+# バックアップのメモ。S3のユーザーメタデータ（合計2KB）にパーセントエンコードして収まる長さ
+NOTE_MAX_LENGTH = 100
+
 SLOT_OPTION = {
     "type": 3,  # STRING
     "name": "slot",
@@ -18,7 +21,19 @@ COMMANDS = [
                 "type": 1,  # SUB_COMMAND
                 "name": "start",
                 "description": "ゲームサーバーを起動する",
-                "options": [SLOT_OPTION],
+                "options": [
+                    SLOT_OPTION,
+                    {
+                        "type": 3,
+                        "name": "market",
+                        "description": "購入方法（既定はSpot）",
+                        "required": False,
+                        "choices": [
+                            {"name": "Spot", "value": "spot"},
+                            {"name": "オンデマンド", "value": "on-demand"},
+                        ],
+                    },
+                ],
             },
             {
                 "type": 1,
@@ -29,7 +44,7 @@ COMMANDS = [
                     {
                         "type": 5,  # BOOLEAN
                         "name": "force",
-                        "description": "保存せずに停止する",
+                        "description": "保存せずに停止する（確認ボタンを表示）",
                         "required": False,
                     },
                 ],
@@ -54,8 +69,15 @@ COMMANDS = [
                     {
                         "type": 3,
                         "name": "name",
-                        "description": "バックアップ名（小文字の英数字とハイフン）",
-                        "required": True,
+                        "description": "バックアップ名（小文字の英数字とハイフン。省略時は日時）",
+                        "required": False,
+                    },
+                    {
+                        "type": 3,
+                        "name": "note",
+                        "description": "メモ",
+                        "required": False,
+                        "max_length": NOTE_MAX_LENGTH,
                     },
                 ],
             },

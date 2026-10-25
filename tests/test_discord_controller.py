@@ -172,7 +172,7 @@ def test_diff_permissions():
 
 
 def test_launch_plan_order():
-    plan = ctl.launch_plan(["a", "b"], ["s1", "s2"], allow_on_demand=True)
+    plan = ctl.launch_plan(["a", "b"], ["s1", "s2"], ["spot", "on-demand"])
     assert plan[:4] == [
         ("spot", "a", "s1"),
         ("spot", "a", "s2"),
@@ -180,7 +180,75 @@ def test_launch_plan_order():
         ("spot", "b", "s2"),
     ]
     assert plan[4] == ("on-demand", "a", "s1")
-    assert len(ctl.launch_plan(["a", "b"], ["s1", "s2"], allow_on_demand=False)) == 4
+    assert len(ctl.launch_plan(["a", "b"], ["s1", "s2"], ["spot"])) == 4
+
+
+@pytest.mark.parametrize(
+    ("market", "fallback", "expected"),
+    [
+        (None, False, ["spot"]),
+        (None, True, ["spot", "on-demand"]),
+        ("spot", True, ["spot", "on-demand"]),
+        ("on-demand", False, ["on-demand"]),
+        ("on-demand", True, ["on-demand"]),
+    ],
+)
+def test_launch_markets(market, fallback, expected):
+    assert ctl.launch_markets(market, fallback) == expected
+
+
+def test_launch_on_demand_skips_spot():
+    ec2 = FakeEC2()
+    config = {**CONFIG, "allow_on_demand_fallback": False}
+    result = _controller(ec2=ec2).launch("mc", config, "sg-1", "on-demand")
+    assert result["market"] == "on-demand"
+    assert len(ec2.launched) == 1
+    assert "InstanceMarketOptions" not in ec2.launched[0]
+
+
+def test_lock_records_requester_id():
+    c = _controller(ec2=FakeEC2({"i-1": "running"}))
+    version = c.acquire_lock("mc", "alice", "u-1")
+    c.record_instance("mc", version, "i-1")
+    lock, _ = c.read_lock("mc")
+    assert lock["requested_by"] == "alice"
+    assert lock["requested_by_id"] == "u-1"
+    assert lock["instance_id"] == "i-1"
+
+
+def test_alive_slots():
+    ec2 = boto3.client("ec2", region_name="ap-northeast-1")
+    stub = Stubber(ec2)
+
+    def instance(instance_id, state, tags):
+        return {
+            "InstanceId": instance_id,
+            "State": {"Name": state},
+            "Tags": [{"Key": k, "Value": v} for k, v in tags.items()],
+        }
+
+    stub.add_response(
+        "describe_instances",
+        {
+            "Reservations": [
+                {
+                    "Instances": [
+                        instance("i-1", "running", {"ManagedBy": "spot-play", "Slot": "mc"}),
+                        instance("i-2", "pending", {"ManagedBy": "spot-play", "Slot": "valheim"}),
+                        instance("i-3", "running", {"ManagedBy": "spot-play"}),
+                    ]
+                }
+            ]
+        },
+        {
+            "Filters": [
+                {"Name": "tag:ManagedBy", "Values": ["spot-play"]},
+                {"Name": "instance-state-name", "Values": ["pending", "running"]},
+            ]
+        },
+    )
+    with stub:
+        assert _controller(ec2=ec2).alive_slots() == {"mc": "running", "valheim": "pending"}
 
 
 def test_common_architecture():
@@ -246,15 +314,31 @@ def _backup_controller(monkeypatch):
     return c, Stubber(s3)
 
 
-def _copy_params():
+def _copy_params(**directive):
     return {
         "Bucket": "b",
         "Key": "backups/mc/test/state.tar.zst",
         "CopySource": {"Bucket": "b", "Key": "slots/mc/state.tar.zst", "VersionId": "source-v1"},
         "IfNoneMatch": "*",
-        "MetadataDirective": "COPY",
         "TaggingDirective": "REPLACE",
+        **(directive or {"MetadataDirective": "COPY"}),
     }
+
+
+def test_backup_note_is_added_to_original_metadata(monkeypatch):
+    c, stub = _backup_controller(monkeypatch)
+    stub.add_response("head_object", {**HEAD, "ContentType": "application/zstd"})
+    expected = _copy_params(
+        MetadataDirective="REPLACE",
+        Metadata={"kind": "checkpoint", "clean": "false", "note": "Mod%E6%9B%B4%E6%96%B0%E5%89%8D"},
+        ContentType="application/zstd",
+    )
+    stub.add_response("copy_object", {"VersionId": "backup-v1"}, expected)
+    with stub:
+        result = c.backup("mc", "test", "Mod更新前")
+    assert result["note"] == "Mod更新前"
+    assert result["kind"] == "checkpoint"
+    stub.assert_no_pending_responses()
 
 
 def test_backup_pins_source_version_and_preserves_metadata(monkeypatch):

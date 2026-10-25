@@ -120,17 +120,19 @@ MINECRAFT_EULA=true bash examples/minecraft-java/make-neoforge-base.sh base.tar.
 
 | コマンド | 動作 |
 | --- | --- |
-| `/spot start <slot>` | 起動する。接続できるようになると通知チャンネルに［停止］［状態］ボタン付きで通知する |
-| `/spot stop <slot> [force]` | 保存してから停止する。`force:true` なら保存せずに停止する |
+| `/spot start <slot> [market]` | 起動する。接続できるようになると、起動した人をメンションして通知チャンネルに［停止］［状態］ボタン付きで通知する。起動済みなら接続先と状態を返す。`market:オンデマンド` ならSpotを試さずオンデマンドで起動する |
+| `/spot stop <slot> [force]` | 保存してから停止する。`force:true` なら確認ボタンを表示し、押すと保存せずに停止する |
 | `/spot status [slot]` | 状態（稼働中・停止中、接続先、最終保存）を表示する |
-| `/spot list` | Slotの一覧を表示する |
-| `/spot backup <slot> <name>` | S3上の保存済みstateを名前付きでコピーする。稼働中でも実行可 |
+| `/spot list` | Slotの一覧（状態、接続先、最終プレイ日時、stateのサイズ）を表示する。停止中のSlotには［起動］ボタンを付ける |
+| `/spot backup <slot> [name] [note]` | S3上の保存済みstateを名前付きでコピーする。稼働中でも実行可 |
+
+Slot名の入力候補には稼働中・停止中を併記します。`market:オンデマンド` は `slot.json` の `allow_on_demand_fallback` の設定によらず使えます（この設定はSpotが取れなかったときの自動切り替えだけを決めます）。
 
 DMや他のサーバーからの操作は受け付けません。Runnerのログはインスタンス上で `journalctl -u spot-play-runner` で確認できます。
 
 ### バックアップと手動復元
 
-バックアップ先は `backups/<slot>/<name>/state.tar.zst` です。名前は小文字の英数字とハイフンのみで、同名への上書きは拒否します。元の保存時刻と種類をDiscordに表示します。実行時のプレイ状況を新たに保存する操作ではなく、最新のcheckpointまたは停止時のstateのコピーです。上限は5GiB、自動削除はありません。
+バックアップ先は `backups/<slot>/<name>/state.tar.zst` です。名前は小文字の英数字とハイフンのみで、省略すると日本時間の日時（例: `20261025-153000`）になります。同名への上書きは拒否します。`note` に書いたメモ（100文字まで）は、元のstateのメタデータに加えて `note` としてパーセントエンコードで保存します。元の保存時刻と種類をDiscordに表示します。実行時のプレイ状況を新たに保存する操作ではなく、最新のcheckpointまたは停止時のstateのコピーです。上限は5GiB、自動削除はありません。
 
 復元コマンドはありません。手動復元は、Slotを正常に停止し、EC2の終了とlockの解放まで確認してから行ってください。復元前の状態を別名でバックアップし、復元作業中は他の人が起動しないようにします。
 

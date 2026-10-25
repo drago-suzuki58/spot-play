@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -174,19 +175,52 @@ def test_operator_role(invoked, monkeypatch):
     assert body["type"] == app.DEFERRED_MESSAGE
 
 
-def test_autocomplete(monkeypatch):
+def _autocomplete(monkeypatch, alive):
     monkeypatch.setattr(app.ctl, "list_slots", lambda: ["mc-create", "mc-vanilla", "valheim"])
+    monkeypatch.setattr(app.ctl, "alive_slots", alive)
     interaction = _command("start", {"slot": "mc"})
     interaction["type"] = app.AUTOCOMPLETE
     body = _body(app.handler(_http_event(interaction), CONTEXT))
     assert body["type"] == app.AUTOCOMPLETE_RESULT
-    assert [c["value"] for c in body["data"]["choices"]] == ["mc-create", "mc-vanilla"]
+    return body["data"]["choices"]
+
+
+def test_autocomplete_shows_state(monkeypatch):
+    choices = _autocomplete(monkeypatch, lambda: {"mc-vanilla": "running", "valheim": "pending"})
+    assert choices == [
+        {"name": "mc-create（停止中）", "value": "mc-create"},
+        {"name": "mc-vanilla（稼働中）", "value": "mc-vanilla"},
+    ]
+
+
+def test_autocomplete_without_state_on_error(monkeypatch):
+    def fail():
+        raise RuntimeError("boom")
+
+    choices = _autocomplete(monkeypatch, fail)
+    assert choices == [
+        {"name": "mc-create", "value": "mc-create"},
+        {"name": "mc-vanilla", "value": "mc-vanilla"},
+    ]
+
+
+RUNNING = {
+    "InstanceId": "i-1",
+    "State": {"Name": "running"},
+    "InstanceType": "m9g.large",
+    "InstanceLifecycle": "spot",
+    "LaunchTime": datetime(2026, 10, 24, tzinfo=timezone.utc),
+    "Tags": [{"Key": "DnsName", "Value": "mc.play.example.org"}],
+}
 
 
 class FakeController:
-    def __init__(self, already=None, launch_error=False):
+    def __init__(self, already=None, launch_error=False, lock=None):
         self.already = already
         self.launch_error = launch_error
+        self.lock = lock
+        self.locked_by = []
+        self.launched_markets = []
         self.deleted = []
         self.recorded = []
         self.stopped = []
@@ -195,20 +229,35 @@ class FakeController:
     def load_slot(self, slot):
         if slot == "missing":
             raise ctl.SlotNotFound(slot)
+        if slot == "broken":
+            raise ctl.SlotError("dns is required")
         return {"ports": [], "dns": f"{slot}.play.example.org"}
 
-    def acquire_lock(self, slot, user):
+    def acquire_lock(self, slot, user, user_id=None):
         if self.already is not None:
             raise ctl.AlreadyRunning(self.already or None)
+        self.locked_by.append((user, user_id))
         return "v1"
+
+    def read_lock(self, slot):
+        return (self.lock, "v2") if self.lock else None
 
     def sync_security_group(self, slot, ports):
         return "sg-1"
 
-    def launch(self, slot, config, sg):
+    def launch(self, slot, config, sg, market=None):
+        self.launched_markets.append(market)
         if self.launch_error:
             raise ctl.LaunchError("spot/m9g.large/subnet-a: InsufficientInstanceCapacity")
         return {"instance_id": "i-1", "instance_type": "m9g.large", "market": "spot"}
+
+    def status(self, slot):
+        return {"slot": slot, "instance": self.running_instance(slot), "state": None}
+
+    def last_state(self, slot):
+        if slot != "mc":
+            return None
+        return {"saved_at": datetime(2026, 10, 23, tzinfo=timezone.utc), "size": 3 * 1024**2}
 
     def record_instance(self, slot, version, instance_id):
         self.recorded.append((slot, version, instance_id))
@@ -217,7 +266,7 @@ class FakeController:
         self.deleted.append((slot, version))
 
     def running_instance(self, slot):
-        return {"InstanceId": "i-1"} if slot == "mc" else None
+        return RUNNING if slot == "mc" else None
 
     def request_stop(self, instance_id, force):
         self.stopped.append((instance_id, force))
@@ -234,17 +283,38 @@ class FakeController:
 def test_process_start(monkeypatch, sent):
     fake = FakeController()
     monkeypatch.setattr(app, "ctl", fake)
-    app.handler({"kind": "interaction", "interaction": _command("start", {"slot": "mc"})}, CONTEXT)
+    interaction = _command("start", {"slot": "mc"})
+    interaction["member"]["user"]["id"] = "u-1"
+    app.handler({"kind": "interaction", "interaction": interaction}, CONTEXT)
     assert fake.recorded == [("mc", "v1", "i-1")]
+    assert fake.locked_by == [("alice", "u-1")]
+    assert fake.launched_markets == [None]
     ((kind, message),) = sent
     assert kind == "edit"
     assert "m9g.large" in _text(message)
 
 
-def test_process_start_already_running(monkeypatch, sent):
-    monkeypatch.setattr(app, "ctl", FakeController(already="i-9"))
+def test_process_start_on_demand(monkeypatch, sent):
+    fake = FakeController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("start", {"slot": "mc", "market": "on-demand"}))
+    assert fake.launched_markets == ["on-demand"]
+
+
+def test_process_start_already_running_shows_status(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController(already="i-1"))
     app.handler({"kind": "interaction", "interaction": _command("start", {"slot": "mc"})}, CONTEXT)
-    assert "すでに起動" in _text(sent[0][1])
+    message = sent[0][1]
+    assert "すでに起動" in _text(message)
+    assert "mc.play.example.org" in _text(message)
+    assert _custom_ids(message) == ["stop:mc", "status:mc"]
+    assert message["components"][1]["accent_color"] == app.views.GREEN
+
+
+def test_process_start_launch_in_progress(monkeypatch, sent):
+    monkeypatch.setattr(app, "ctl", FakeController(already=""))
+    app.process_interaction(_command("start", {"slot": "mc"}))
+    assert "起動処理中" in _text(sent[0][1])
 
 
 def test_process_start_launch_error_releases_lock(monkeypatch, sent):
@@ -281,6 +351,30 @@ def test_process_stop_not_running(monkeypatch, sent):
     assert "起動していません" in _text(sent[0][1])
 
 
+def _button(custom_id):
+    return {"type": app.MESSAGE_COMPONENT, "token": "tok", "data": {"custom_id": custom_id}}
+
+
+def test_force_stop_asks_for_confirmation(monkeypatch, sent):
+    fake = FakeController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_command("stop", {"slot": "mc", "force": True}))
+    assert fake.stopped == []
+    assert _custom_ids(sent[0][1]) == ["force-stop:mc:i-1"]
+
+    app.process_interaction(_button("force-stop:mc:i-1"))
+    assert fake.stopped == [("i-1", True)]
+    assert "保存せずに停止しました" in _text(sent[1][1])
+
+
+def test_force_stop_button_ignores_other_instance(monkeypatch, sent):
+    fake = FakeController()
+    monkeypatch.setattr(app, "ctl", fake)
+    app.process_interaction(_button("force-stop:mc:i-old"))
+    assert fake.stopped == []
+    assert "停止しませんでした" in _text(sent[0][1])
+
+
 def test_status_card():
     instance = {
         "State": {"Name": "running"},
@@ -303,12 +397,40 @@ def test_status_card():
 
 def test_slot_list(monkeypatch, sent):
     fake = FakeController()
-    fake.list_slots = lambda: ["mc", "other"]
+    fake.list_slots = lambda: ["mc", "other", "broken"]
     monkeypatch.setattr(app, "ctl", fake)
     app.handler({"kind": "interaction", "interaction": _command("list")}, CONTEXT)
     ((_, message),) = sent
-    assert "mc" in _text(message) and "稼働中" in _text(message) and "停止中" in _text(message)
-    assert _custom_ids(message) == ["status:mc", "status:other"]
+    text = _text(message)
+    assert "稼働中" in text and "停止中" in text
+    assert "`mc.play.example.org`" in text and "3.0 MB" in text and "<t:" in text
+    assert "保存なし" in text and "接続先不明" in text
+    assert _custom_ids(message) == ["status:mc", "start:other", "start:broken"]
+
+
+def test_slot_list_is_truncated():
+    entries = [
+        {"slot": f"s{i}", "running": False, "dns": None, "state": None}
+        for i in range(app.views.LIST_LIMIT)
+    ]
+    message = app.views.slot_list(entries, app.views.LIST_LIMIT + 3)
+    assert "ほか3件" in _text(message)
+
+    def count(component):
+        children = component.get("components", [])
+        if "accessory" in component:
+            children = [*children, component["accessory"]]
+        return 1 + sum(count(c) for c in children)
+
+    assert sum(count(c) for c in message["components"]) <= 40
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [(512, "512 B"), (2048, "2.0 KB"), (5 * 1024**2, "5.0 MB"), (3 * 1024**3, "3.0 GB")],
+)
+def test_size_text(size, expected):
+    assert app.views.size_text(size) == expected
 
 
 def test_status_button_reply_is_ephemeral(monkeypatch, sent):
@@ -340,6 +462,35 @@ def test_runner_ready_notifies_with_buttons(monkeypatch, sent):
     (message,) = sent
     assert "mc.play.example.org" in _text(message)
     assert _custom_ids(message) == ["stop:mc", "status:mc"]
+    assert message["allowed_mentions"] == {"users": []}
+
+
+def test_runner_ready_mentions_requester(monkeypatch, sent):
+    lock = {"instance_id": "i-1", "requested_by_id": "u-1"}
+    monkeypatch.setattr(app, "ctl", FakeController(lock=lock))
+    app.handler(_runner_event("RunnerReady", instance_id="i-1"), CONTEXT)
+    (message,) = sent
+    assert "<@u-1>" in _text(message)
+    assert message["allowed_mentions"] == {"users": ["u-1"]}
+
+
+def test_runner_ready_does_not_mention_for_other_instance(monkeypatch, sent):
+    lock = {"instance_id": "i-new", "requested_by_id": "u-1"}
+    monkeypatch.setattr(app, "ctl", FakeController(lock=lock))
+    app.handler(_runner_event("RunnerReady", instance_id="i-old"), CONTEXT)
+    assert "<@" not in _text(sent[0])
+
+
+def test_runner_ready_is_sent_even_if_lock_read_fails(monkeypatch, sent):
+    fake = FakeController()
+
+    def fail(slot):
+        raise RuntimeError("boom")
+
+    fake.read_lock = fail
+    monkeypatch.setattr(app, "ctl", fake)
+    app.handler(_runner_event("RunnerReady", instance_id="i-1"), CONTEXT)
+    assert len(sent) == 1
 
 
 def test_runner_events(monkeypatch, sent):
@@ -391,16 +542,23 @@ def test_backup_response(monkeypatch, sent):
     fake = FakeController()
     calls = []
 
-    def backup(slot, name):
-        calls.append((slot, name))
-        return {"saved_at": datetime(2026, 10, 24, tzinfo=timezone.utc), "kind": "checkpoint"}
+    def backup(slot, name, note):
+        calls.append((slot, name, note))
+        state = {"saved_at": datetime(2026, 10, 24, tzinfo=timezone.utc), "kind": "checkpoint"}
+        return {**state, "note": note} if note else state
 
     fake.backup = backup
     monkeypatch.setattr(app, "ctl", fake)
     app.process_interaction(_command("backup", {"slot": "mc", "name": "before-update"}))
-    assert calls == [("mc", "before-update")]
+    assert calls == [("mc", "before-update", None)]
     assert "before-update" in _text(sent[0][1])
     assert "checkpoint" in _text(sent[0][1])
+
+    app.process_interaction(_command("backup", {"slot": "mc", "note": " Mod更新前 "}))
+    _, name, note = calls[1]
+    assert re.fullmatch(r"\d{8}-\d{6}", name)
+    assert note == "Mod更新前"
+    assert "Mod更新前" in _text(sent[1][1])
 
 
 def test_backup_error_response(monkeypatch, sent):

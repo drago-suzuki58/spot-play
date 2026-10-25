@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 from botocore.exceptions import ClientError
 from slot_contract import SlotError, load_slot_json, validate_slot_name
@@ -85,11 +86,17 @@ def diff_permissions(current: list[dict], ports: list[dict]) -> tuple[list[dict]
     return revoke, authorize
 
 
+def launch_markets(market: str | None, allow_on_demand_fallback: bool) -> list[str]:
+    """試す購入方法の順序。オンデマンドを明示した場合はSpotを試さない。"""
+    if market == "on-demand":
+        return ["on-demand"]
+    return ["spot", "on-demand"] if allow_on_demand_fallback else ["spot"]
+
+
 def launch_plan(
-    instance_types: list[str], subnet_ids: list[str], allow_on_demand: bool
+    instance_types: list[str], subnet_ids: list[str], markets: list[str]
 ) -> list[tuple[str, str, str]]:
     """(購入方法, インスタンスタイプ, サブネット)を試す順に並べる。"""
-    markets = ["spot", "on-demand"] if allow_on_demand else ["spot"]
     return [(m, t, s) for m in markets for t in instance_types for s in subnet_ids]
 
 
@@ -181,13 +188,14 @@ class Controller:
     def delete_lock_version(self, slot: str, version_id: str) -> None:
         self.s3.delete_object(Bucket=self.bucket, Key=self._lock_key(slot), VersionId=version_id)
 
-    def acquire_lock(self, slot: str, requested_by: str) -> str:
+    def acquire_lock(self, slot: str, requested_by: str, requested_by_id: str | None = None) -> str:
         """lockを作成してVersionIdを返す。起動中・起動処理中ならAlreadyRunning。"""
         for _ in range(LOCK_ATTEMPTS):
             lock = {
                 "instance_id": None,
                 "created_at": _now().isoformat(),
                 "requested_by": requested_by,
+                "requested_by_id": requested_by_id,
             }
             version_id = self._put_lock(slot, lock, create=True)
             if version_id:
@@ -230,6 +238,27 @@ class Controller:
                 return None
             raise
         return reservations[0]["Instances"][0] if reservations else None
+
+    def alive_slots(self) -> dict[str, str]:
+        """稼働中（pending/running）のインスタンスを持つSlotと、その状態。
+
+        lockを1件ずつ読まずに1回の呼び出しで済ませる。応答の速さが要るautocomplete用。
+        """
+        paginator = self.ec2.get_paginator("describe_instances")
+        pages = paginator.paginate(
+            Filters=[
+                {"Name": "tag:ManagedBy", "Values": [MANAGED_BY]},
+                {"Name": "instance-state-name", "Values": list(ALIVE_STATES)},
+            ]
+        )
+        slots = {}
+        for page in pages:
+            for reservation in page["Reservations"]:
+                for instance in reservation["Instances"]:
+                    tags = {t["Key"]: t["Value"] for t in instance.get("Tags", [])}
+                    if "Slot" in tags:
+                        slots[tags["Slot"]] = instance["State"]["Name"]
+        return slots
 
     def instance_state(self, instance_id: str) -> str | None:
         instance = self.describe(instance_id)
@@ -297,8 +326,14 @@ class Controller:
         }
         return common_architecture(supported)
 
-    def launch(self, slot: str, config: dict, security_group_id: str) -> dict:
-        """容量不足などの場合は次の候補を試す。起動したインスタンスの情報を返す。"""
+    def launch(
+        self, slot: str, config: dict, security_group_id: str, requested_market: str | None = None
+    ) -> dict:
+        """容量不足などの場合は次の候補を試す。起動したインスタンスの情報を返す。
+
+        requested_market="on-demand" は最初からオンデマンドで起動する。利用者が明示的に選ぶ
+        操作のため、allow_on_demand_fallback（Spotが取れないときの自動切り替え）には左右されない。
+        """
         arch = self.architecture(config["instance_types"])
         tags = [
             {"Key": "Name", "Value": f"spot-play-{slot}"},
@@ -308,9 +343,8 @@ class Controller:
             {"Key": "DnsTtl", "Value": "60"},
         ]
         errors = []
-        plan = launch_plan(
-            config["instance_types"], self.subnet_ids, config["allow_on_demand_fallback"]
-        )
+        markets = launch_markets(requested_market, config["allow_on_demand_fallback"])
+        plan = launch_plan(config["instance_types"], self.subnet_ids, markets)
         for market, instance_type, subnet_id in plan:
             params = {
                 "LaunchTemplate": {
@@ -381,7 +415,11 @@ class Controller:
             if _error_code(e) in NOT_FOUND:
                 return None
             raise
-        return {"saved_at": head["LastModified"], **head.get("Metadata", {})}
+        return {
+            "saved_at": head["LastModified"],
+            "size": head["ContentLength"],
+            **head.get("Metadata", {}),
+        }
 
     def status(self, slot: str) -> dict:
         return {
@@ -390,7 +428,8 @@ class Controller:
             "state": self.last_state(slot),
         }
 
-    def backup(self, slot: str, name: str) -> dict:
+    def backup(self, slot: str, name: str, note: str | None = None) -> dict:
+        """保存済みstateを backups/ にコピーする。noteは元のメタデータに加えて残す。"""
         self.load_slot(slot)
         # パスを組み立てる前に検証する。Slotと同じ文字集合を使う。
         try:
@@ -407,6 +446,17 @@ class Controller:
         if head["ContentLength"] > MAX_COPY_BYTES:
             raise BackupError("5GiBを超えるstateはこのコマンドでコピーできません。")
         destination = f"backups/{slot}/{name}/state.tar.zst"
+        metadata = head.get("Metadata", {})
+        if note:
+            # ユーザーメタデータはASCIIしか確実に扱えないため、パーセントエンコードして保存する
+            metadata = {**metadata, "note": quote(note, safe="")}
+            directive = {
+                "MetadataDirective": "REPLACE",
+                "Metadata": metadata,
+                "ContentType": head.get("ContentType", "binary/octet-stream"),
+            }
+        else:
+            directive = {"MetadataDirective": "COPY"}
         try:
             result = self.s3.copy_object(
                 Bucket=self.bucket,
@@ -414,8 +464,8 @@ class Controller:
                 # HEADとコピーの間にcheckpointが更新されても、表示した版をコピーする。
                 CopySource={"Bucket": self.bucket, "Key": key, "VersionId": head["VersionId"]},
                 IfNoneMatch="*",
-                MetadataDirective="COPY",
                 TaggingDirective="REPLACE",
+                **directive,
             )
         except ClientError as e:
             if _error_code(e) == "PreconditionFailed":
@@ -430,4 +480,5 @@ class Controller:
             "version_id": result["VersionId"],
             "saved_at": head["LastModified"],
             **head.get("Metadata", {}),
+            **({"note": note} if note else {}),
         }

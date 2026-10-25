@@ -126,21 +126,54 @@ def status_message(statuses: list[dict]) -> dict:
     return message(*[status_card(s) for s in statuses[:8]])
 
 
-def slot_list(slots: list[tuple[str, bool]]) -> dict:
-    """(Slot名, 稼働中か)の一覧。"""
-    if not slots:
+def size_text(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    value = size / 1024
+    for unit in ("KB", "MB"):
+        if value < 1024:
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+# 1メッセージのコンポーネント数（最大40）に収める。1件あたりSection・Text・Buttonの3つ
+LIST_LIMIT = 12
+
+
+def slot_list(entries: list[dict], total: int) -> dict:
+    """先頭LIST_LIMIT件のSlotの一覧。
+
+    entryは slot, running, dns（不明ならNone）, state（last_stateの結果）。
+    """
+    if not entries:
         return notice(GRAY, "Slotがありません")
     sections = []
-    for slot, running in slots[:20]:
-        label = "稼働中" if running else "停止中"
+    for entry in entries[:LIST_LIMIT]:
+        slot, running, state = entry["slot"], entry["running"], entry["state"]
+        details = [f"`{entry['dns']}`" if entry["dns"] else "接続先不明（slot.jsonを確認）"]
+        if state:
+            details.append(f"最終プレイ <t:{int(state['saved_at'].timestamp())}:R>")
+            details.append(size_text(state["size"]))
+        else:
+            details.append("保存なし")
+        accessory = (
+            button("状態", f"status:{slot}")
+            if running
+            else button("起動", f"start:{slot}", SUCCESS)
+        )
         sections.append(
             {
                 "type": 9,
-                "components": [text(f"**{slot}**　{label}")],
-                "accessory": button("状態", f"status:{slot}"),
+                "components": [
+                    text(f"**{slot}**　{'稼働中' if running else '停止中'}\n" + " · ".join(details))
+                ],
+                "accessory": accessory,
             }
         )
-    return message(container(BLUE, text("### Slot一覧"), separator(), *sections))
+    rest = total - len(sections)
+    footer = [text(f"ほか{rest}件は `/spot status` で確認してください。")] if rest > 0 else []
+    return message(container(BLUE, text("### Slot一覧"), separator(), *sections, *footer))
 
 
 # --- 操作の結果 ---
@@ -155,10 +188,32 @@ def starting(slot: str, launched: dict, user: str) -> dict:
     return notice(BLUE, f"{slot} を起動しています", body)
 
 
-def already_running(slot: str, instance_id: str | None) -> dict:
-    if instance_id:
-        return notice(GREEN, f"{slot} はすでに起動しています", f"`{instance_id}`")
+def already_running(status: dict) -> dict:
+    """起動済みのSlotの接続先と状態を返す。"""
+    return message(text(f"{status['slot']} はすでに起動しています。"), status_card(status))
+
+
+def launch_in_progress(slot: str) -> dict:
     return notice(BLUE, f"{slot} は起動処理中です", "しばらく待ってから状態を確認してください。")
+
+
+def confirm_force_stop(slot: str, instance_id: str) -> dict:
+    # 確認の間に別のインスタンスへ入れ替わっても止めないよう、対象のIDをボタンに含める
+    return message(
+        card(
+            ORANGE,
+            f"{slot} を保存せずに停止しますか？",
+            f"`{instance_id}`\n前回の保存以降の進行は失われます。",
+            separator(),
+            row(button("保存せずに停止", f"force-stop:{slot}:{instance_id}", DANGER)),
+        )
+    )
+
+
+def force_stop_target_gone(slot: str) -> dict:
+    return notice(
+        GRAY, f"{slot} は停止しませんでした", "確認したインスタンスはもう稼働していません。"
+    )
 
 
 def stopping(slot: str, force: bool, user: str) -> dict:
@@ -176,10 +231,11 @@ def not_running(slot: str) -> dict:
 def backup_saved(slot: str, name: str, state: dict) -> dict:
     saved = int(state["saved_at"].timestamp())
     kind = KINDS.get(state.get("kind"), "不明")
+    note = f"**メモ**　{state['note']}\n" if state.get("note") else ""
     return notice(
         GREEN,
         f"{slot} のバックアップを作成しました",
-        f"**名前**　`{name}`\n**元の保存**　<t:{saved}:f>（{kind}）\n"
+        f"**名前**　`{name}`\n{note}**元の保存**　<t:{saved}:f>（{kind}）\n"
         "S3に保存済みのstateをコピーしました。現在のプレイ状況を保存する操作ではありません。",
     )
 
@@ -187,16 +243,22 @@ def backup_saved(slot: str, name: str, state: dict) -> dict:
 # --- 通知 ---
 
 
-def ready(slot: str, dns: str) -> dict:
-    return message(
+def ready(slot: str, dns: str, requested_by_id: str | None = None) -> dict:
+    body = f"**接続先**　`{dns}`"
+    if requested_by_id:
+        body += f"\n<@{requested_by_id}> 起動が完了しました。"
+    result = message(
         card(
             GREEN,
             f"{slot} に接続できます",
-            f"**接続先**　`{dns}`",
+            body,
             separator(),
             row(button("停止", f"stop:{slot}", DANGER), button("状態", f"status:{slot}")),
         )
     )
+    # 起動した人だけに通知し、ほかのメンションは鳴らさない
+    result["allowed_mentions"] = {"users": [requested_by_id] if requested_by_id else []}
+    return result
 
 
 def runner_stopping(slot: str, reason: str) -> dict:
